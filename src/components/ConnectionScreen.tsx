@@ -8,6 +8,7 @@ import {
   ChevronRight,
   ShieldAlert,
   Smartphone,
+  BookOpen,
 } from "lucide-react";
 import { BRAND_GUIDES, type BrandGuide } from "../data/bloatwareDb";
 import type { ConnectionState } from "../types/optimizer";
@@ -18,12 +19,14 @@ interface ConnectionScreenProps {
   connection: ConnectionState;
   onStartDemo: () => void;
   onForceRefresh: () => void;
+  onOpenGuide: () => void;
 }
 
 export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
   connection,
   onStartDemo,
   onForceRefresh,
+  onOpenGuide,
 }) => {
   const [selectedBrand, setSelectedBrand] = useState<BrandGuide["id"]>("xiaomi");
   const [modeTab, setModeTab] = useState<"usb" | "wireless">("usb");
@@ -96,13 +99,24 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
           </div>
         </div>
 
-        <button
-          onClick={onStartDemo}
-          className="btn-tactile inline-flex items-center gap-2 rounded border border-[#2C3444] bg-[#141923] px-4 py-2.5 text-xs font-semibold text-slate-200 hover:border-emerald-500/50 hover:text-white"
-        >
-          <Play className="h-3.5 w-3.5 text-emerald-400" />
-          Abrir vista previa (Modo Demo)
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={onOpenGuide}
+            className="guide-heartbeat btn-tactile inline-flex items-center gap-2 rounded border border-amber-400/70 bg-amber-400 px-4 py-2.5 text-xs font-extrabold uppercase tracking-wider text-slate-950 hover:bg-amber-300"
+          >
+            <span className="h-2 w-2 rounded-full bg-slate-950" />
+            <BookOpen className="h-3.5 w-3.5" />
+            GUÍA
+          </button>
+
+          <button
+            onClick={onStartDemo}
+            className="btn-tactile inline-flex items-center gap-2 rounded border border-[#2C3444] bg-[#141923] px-4 py-2.5 text-xs font-semibold text-slate-200 hover:border-emerald-500/50 hover:text-white"
+          >
+            <Play className="h-3.5 w-3.5 text-emerald-400" />
+            Abrir vista previa (Modo Demo)
+          </button>
+        </div>
       </div>
 
       <MascotGuide mood={mascotMood} message={mascotText} />

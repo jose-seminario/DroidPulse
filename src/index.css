@@ -51,3 +51,27 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+@keyframes guide-heartbeat {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45);
+  }
+  18% {
+    transform: scale(1.03);
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+  }
+  34% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.35);
+  }
+  50% {
+    transform: scale(1.025);
+    box-shadow: 0 0 0 7px rgba(245, 158, 11, 0);
+  }
+}
+
+.guide-heartbeat {
+  animation: guide-heartbeat 2.4s var(--ease-out) infinite;
+}
