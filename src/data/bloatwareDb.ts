@@ -62,4 +62,4 @@ export const BRAND_GUIDES: BrandGuide[] = [
 ];
 
 export const REMOTE_RULES_URL =
-  "https://raw.githubusercontent.com/droidpulse-community/rules/main/bloatware_db.json";
+  "https://raw.githubusercontent.com/jose-seminario/droidpulse-optimizer/main/src-tauri/resources/bloatware_db.json";

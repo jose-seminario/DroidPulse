@@ -398,10 +398,18 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
 
         let is_sideloaded = installer != "com.android.vending" && installer != "null";
         let dump_cmd = format!(
-            "dumpsys package {} | grep -E 'granted=true|ACCESSIBILITY|SYSTEM_ALERT_WINDOW|REQUEST_INSTALL_PACKAGES'",
+            "dumpsys package {} | grep -E 'granted=true'",
             pkg
         );
         let perm_dump = run_shell(app, serial, &dump_cmd).unwrap_or_default();
+        let overlay_op = run_shell(app, serial, &format!("cmd appops get {} SYSTEM_ALERT_WINDOW", pkg))
+            .unwrap_or_default();
+        let install_op = run_shell(
+            app,
+            serial,
+            &format!("cmd appops get {} REQUEST_INSTALL_PACKAGES", pkg),
+        )
+        .unwrap_or_default();
 
         let watched = [
             ("android.permission.SYSTEM_ALERT_WINDOW", "Dibujar sobre otras apps"),
@@ -414,10 +422,19 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
 
         let mut dangerous_permissions = Vec::new();
         for (perm, friendly) in watched {
-            if perm_dump.contains(perm)
-                || (perm == "android.permission.BIND_ACCESSIBILITY_SERVICE"
-                    && enabled_acc.contains(pkg))
-            {
+            let granted = match perm {
+                "android.permission.SYSTEM_ALERT_WINDOW" => {
+                    overlay_op.contains("allow")
+                        || (perm_dump.contains(perm) && perm_dump.contains("granted=true"))
+                }
+                "android.permission.REQUEST_INSTALL_PACKAGES" => {
+                    install_op.contains("allow")
+                        || (perm_dump.contains(perm) && perm_dump.contains("granted=true"))
+                }
+                "android.permission.BIND_ACCESSIBILITY_SERVICE" => enabled_acc.contains(pkg),
+                _ => perm_dump.contains(perm),
+            };
+            if granted {
                 dangerous_permissions.push(friendly.to_string());
             }
         }

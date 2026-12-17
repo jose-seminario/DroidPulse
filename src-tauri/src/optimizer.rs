@@ -164,8 +164,17 @@ pub fn restore_backup(app: &AppHandle, serial: &str, backup_id: &str) -> Result<
     let anim_t = parse_anim_scale(&snap.prev_anim_transition);
     let anim_a = parse_anim_scale(&snap.prev_anim_animator);
 
-    let _ = run_shell(app, serial, "wm size reset");
-    let _ = run_shell(app, serial, "wm density reset");
+    if let Some((w, h)) = parse_override_size_pair(&snap.prev_wm_size) {
+        let _ = run_shell(app, serial, &format!("wm size {}x{}", w, h));
+    } else {
+        let _ = run_shell(app, serial, "wm size reset");
+    }
+
+    if let Some(d) = parse_override_density(&snap.prev_wm_density) {
+        let _ = run_shell(app, serial, &format!("wm density {}", d));
+    } else {
+        let _ = run_shell(app, serial, "wm density reset");
+    }
     let _ = run_shell(
         app,
         serial,
@@ -361,15 +370,40 @@ pub fn boost_ram_and_processes(
     })
 }
 
+fn parse_size_line(line: &str) -> Option<(u32, u32)> {
+    if let Some(dim) = line.split(':').nth(1) {
+        let mut parts = dim.trim().split('x');
+        if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
+            if let (Ok(wi), Ok(hi)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                return Some((wi, hi));
+            }
+        }
+    }
+    None
+}
+
 fn parse_size_pair(raw: &str) -> Option<(u32, u32)> {
-    // Handles "Physical size: 1080x2400" or "Override size: 720x1600"
-    for line in raw.lines().rev() {
-        if let Some(dim) = line.split(':').nth(1) {
-            let mut parts = dim.trim().split('x');
-            if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
-                if let (Ok(wi), Ok(hi)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
-                    return Some((wi, hi));
-                }
+    // Always prioritize Physical size so repeated Turbo activations don't double-shrink Override size
+    for line in raw.lines() {
+        if line.contains("Physical size") {
+            if let Some(pair) = parse_size_line(line) {
+                return Some(pair);
+            }
+        }
+    }
+    for line in raw.lines() {
+        if let Some(pair) = parse_size_line(line) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn parse_override_size_pair(raw: &str) -> Option<(u32, u32)> {
+    for line in raw.lines() {
+        if line.contains("Override size") {
+            if let Some(pair) = parse_size_line(line) {
+                return Some(pair);
             }
         }
     }
@@ -377,10 +411,33 @@ fn parse_size_pair(raw: &str) -> Option<(u32, u32)> {
 }
 
 fn parse_density(raw: &str) -> Option<u32> {
-    for line in raw.lines().rev() {
+    // Always prioritize Physical density so repeated Turbo activations scale from native DPI
+    for line in raw.lines() {
+        if line.contains("Physical density") {
+            if let Some(val) = line.split(':').nth(1) {
+                if let Ok(d) = val.trim().parse::<u32>() {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    for line in raw.lines() {
         if let Some(val) = line.split(':').nth(1) {
             if let Ok(d) = val.trim().parse::<u32>() {
                 return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn parse_override_density(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        if line.contains("Override density") {
+            if let Some(val) = line.split(':').nth(1) {
+                if let Ok(d) = val.trim().parse::<u32>() {
+                    return Some(d);
+                }
             }
         }
     }

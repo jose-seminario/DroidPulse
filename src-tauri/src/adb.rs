@@ -25,9 +25,14 @@ pub struct ConnectionState {
 
 pub fn resolve_adb_path(app: &AppHandle) -> PathBuf {
     #[cfg(target_os = "windows")]
-    let candidates = ["resources/adb/adb.exe", "resources/adb/adb"];
+    let candidates = [
+        "resources/adb/adb.exe",
+        "adb/adb.exe",
+        "adb.exe",
+        "resources/adb/adb",
+    ];
     #[cfg(not(target_os = "windows"))]
-    let candidates = ["resources/adb/adb", "resources/adb/adb.exe"];
+    let candidates = ["resources/adb/adb", "adb/adb", "adb", "resources/adb/adb.exe"];
 
     for rel in candidates {
         if let Ok(path) = app
@@ -216,26 +221,29 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
         || brand_lower.contains("redmi")
         || brand_lower.contains("poco")
     {
-        let sec_check = run_shell(
+        let current_scale = run_shell(
             app,
             &serial,
-            "getprop persist.security.adbinput",
+            "settings get global window_animation_scale",
         )
-        .unwrap_or_default();
-        if sec_check.trim() != "1" {
-            // Also verify if setting write fails cleanly
-            let test_write = run_shell(
-                app,
-                &serial,
-                "settings get global window_animation_scale",
+        .unwrap_or_else(|_| "1.0".into());
+        let val = if current_scale.trim().parse::<f32>().is_ok() {
+            current_scale.trim()
+        } else {
+            "1.0"
+        };
+        // Non-destructive no-op write to detect missing "USB debugging (Security settings)"
+        let test_write = run_shell(
+            app,
+            &serial,
+            &format!("settings put global window_animation_scale {}", val),
+        );
+        if test_write.is_err() {
+            xiaomi_security_missing = true;
+            lock_warnings.push(
+                "Xiaomi detectado: activa 'Depuración USB (Ajustes de seguridad)' en Opciones de desarrollador para usar Modo Juego y Red."
+                    .into(),
             );
-            if test_write.is_err() {
-                xiaomi_security_missing = true;
-                lock_warnings.push(
-                    "Xiaomi detectado: activa 'Depuración USB (Ajustes de seguridad)' en Opciones de desarrollador para usar Modo Juego."
-                        .into(),
-                );
-            }
         }
     }
 

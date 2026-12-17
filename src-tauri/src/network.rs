@@ -168,23 +168,49 @@ pub fn apply_network_boost(
             .as_ref()
             .filter(|p| is_valid_package_name(p))
         {
+            let mut found_uid: Option<String> = None;
+
             if let Ok(uid_out) =
-                run_shell(app, serial, &format!("cmd package list packages -U {}", pkg))
+                run_shell(app, serial, &format!("pm list packages -U {}", pkg))
             {
-                // Format: package:com.dts.freefireth uid:10245
-                for token in uid_out.split_whitespace() {
-                    if let Some(uid) = token.strip_prefix("uid:") {
-                        if uid.chars().all(|c| c.is_ascii_digit()) {
-                            let _ = run_shell(
-                                app,
-                                serial,
-                                &format!("cmd netpolicy add restrict-background-whitelist {}", uid),
-                            );
-                            whitelisted_game = Some(pkg.clone());
-                            break;
+                let prefix = format!("package:{} ", pkg);
+                for line in uid_out.lines() {
+                    if line.trim().starts_with(&prefix) {
+                        for token in line.split_whitespace() {
+                            if let Some(uid) = token.strip_prefix("uid:") {
+                                if uid.chars().all(|c| c.is_ascii_digit()) {
+                                    found_uid = Some(uid.to_string());
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
+            }
+
+            if found_uid.is_none() {
+                if let Ok(dump_uid) =
+                    run_shell(app, serial, &format!("dumpsys package {} | grep userId=", pkg))
+                {
+                    for token in dump_uid.split_whitespace() {
+                        if let Some(uid) = token.strip_prefix("userId=") {
+                            let clean = uid.trim_end_matches(|c: char| !c.is_ascii_digit());
+                            if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit()) {
+                                found_uid = Some(clean.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(uid) = found_uid {
+                let _ = run_shell(
+                    app,
+                    serial,
+                    &format!("cmd netpolicy add restrict-background-whitelist {}", uid),
+                );
+                whitelisted_game = Some(pkg.clone());
             }
         }
     } else {
