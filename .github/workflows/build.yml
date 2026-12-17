@@ -1,0 +1,65 @@
+name: Build DroidPulse Windows Installer
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci || npm install
+
+      - name: Download official Android Platform Tools (ADB)
+        shell: pwsh
+        run: |
+          $url = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+          Invoke-WebRequest -Uri $url -OutFile "platform-tools.zip"
+          Expand-Archive -Path "platform-tools.zip" -DestinationPath "pt_temp" -Force
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources/adb" | Out-Null
+          Copy-Item "pt_temp/platform-tools/adb.exe" "src-tauri/resources/adb/"
+          Copy-Item "pt_temp/platform-tools/AdbWinApi.dll" "src-tauri/resources/adb/"
+          Copy-Item "pt_temp/platform-tools/AdbWinUsbApi.dll" "src-tauri/resources/adb/"
+          Remove-Item "platform-tools.zip" -Force
+          Remove-Item "pt_temp" -Recurse -Force
+
+      - name: Generate Tauri icons
+        shell: pwsh
+        run: |
+          node scripts/gen-icon.mjs
+          npx tauri icon src-tauri/icons/app-icon.png -o src-tauri/icons
+
+      - name: Build frontend before Rust check
+        run: npm run build
+
+      - name: Rust check
+        working-directory: src-tauri
+        run: cargo check
+
+      - name: Build Tauri NSIS Installer
+        run: npx tauri build --bundles nsis
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroidPulse-Windows-Installer
+          path: src-tauri/target/release/bundle/nsis/*.exe

@@ -1,0 +1,1 @@
+# Placeholder so Tauri resource glob always resolves in local checks; CI downloads official adb.exe here.

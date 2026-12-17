@@ -1,0 +1,225 @@
+{
+  "version": "2026.12.1",
+  "rules": [
+    {
+      "package": "com.miui.msa.global",
+      "label": "Publicidad del sistema Xiaomi (MSA)",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Muestra anuncios en carpetas y apps de MIUI/HyperOS y consume RAM en segundo plano.",
+      "est_ram_mb": 65,
+      "est_storage_mb": 18
+    },
+    {
+      "package": "com.miui.analytics",
+      "label": "Telemetría Xiaomi Analytics",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Envía estadísticas de uso constantes en segundo plano.",
+      "est_ram_mb": 45,
+      "est_storage_mb": 12
+    },
+    {
+      "package": "com.miui.daemon",
+      "label": "Servicio de diagnóstico MIUI Daemon",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Proceso persistente de telemetría que despierta la CPU sin necesidad.",
+      "est_ram_mb": 55,
+      "est_storage_mb": 15
+    },
+    {
+      "package": "com.miui.videoplayer",
+      "label": "Mi Video",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Reproductor con anuncios y notificaciones frecuentes.",
+      "est_ram_mb": 85,
+      "est_storage_mb": 120
+    },
+    {
+      "package": "com.miui.player",
+      "label": "Mi Música",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Reproductor preinstalado con publicidad y procesos activos.",
+      "est_ram_mb": 70,
+      "est_storage_mb": 95
+    },
+    {
+      "package": "com.android.browser",
+      "label": "Mi Browser / Navegador Xiaomi",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Navegador pesado con noticias y notificaciones; mejor usar Chrome o Brave.",
+      "est_ram_mb": 110,
+      "est_storage_mb": 180
+    },
+    {
+      "package": "com.xiaomi.glgm",
+      "label": "Xiaomi Games (Centro de juegos)",
+      "brand": "xiaomi",
+      "level": "green",
+      "description": "Tienda de minijuegos promocionales preinstalada.",
+      "est_ram_mb": 45,
+      "est_storage_mb": 50
+    },
+    {
+      "package": "com.xiaomi.mipicks",
+      "label": "GetApps (Tienda Xiaomi)",
+      "brand": "xiaomi",
+      "level": "yellow",
+      "description": "Tienda alternativa de Xiaomi. Puedes quitarla si solo usas Google Play Store.",
+      "est_ram_mb": 75,
+      "est_storage_mb": 80
+    },
+    {
+      "package": "com.miui.cloudservice",
+      "label": "Xiaomi Cloud",
+      "brand": "xiaomi",
+      "level": "yellow",
+      "description": "Sincroniza fotos y copias con la nube de Xiaomi. Déjala si la usas.",
+      "est_ram_mb": 55,
+      "est_storage_mb": 40
+    },
+    {
+      "package": "com.samsung.android.bixby.agent",
+      "label": "Asistente Bixby",
+      "brand": "samsung",
+      "level": "green",
+      "description": "Asistente de voz en segundo plano que ocupa memoria continuamente.",
+      "est_ram_mb": 110,
+      "est_storage_mb": 150
+    },
+    {
+      "package": "com.samsung.android.app.spage",
+      "label": "Samsung Free / Noticias",
+      "brand": "samsung",
+      "level": "green",
+      "description": "Panel lateral de noticias y juegos promocionales que carga en RAM.",
+      "est_ram_mb": 95,
+      "est_storage_mb": 90
+    },
+    {
+      "package": "com.samsung.android.game.gametools",
+      "label": "Samsung Game Booster / Tools",
+      "brand": "samsung",
+      "level": "yellow",
+      "description": "Overlay de juegos de Samsung. En gama baja suele añadir consumo extra de RAM.",
+      "est_ram_mb": 65,
+      "est_storage_mb": 45
+    },
+    {
+      "package": "com.samsung.android.ardrawing",
+      "label": "Zona AR / AR Doodle",
+      "brand": "samsung",
+      "level": "green",
+      "description": "Filtros de realidad aumentada pesados que casi nadie usa.",
+      "est_ram_mb": 40,
+      "est_storage_mb": 140
+    },
+    {
+      "package": "com.sec.android.app.sbrowser",
+      "label": "Samsung Internet",
+      "brand": "samsung",
+      "level": "yellow",
+      "description": "Navegador de Samsung. Seguro quitarlo si solo usas Chrome.",
+      "est_ram_mb": 120,
+      "est_storage_mb": 210
+    },
+    {
+      "package": "com.motorola.ccc.notification",
+      "label": "Notificaciones Motorola",
+      "brand": "motorola",
+      "level": "green",
+      "description": "Avisos promocionales y encuestas de Motorola en segundo plano.",
+      "est_ram_mb": 35,
+      "est_storage_mb": 20
+    },
+    {
+      "package": "com.motorola.genie",
+      "label": "Ayuda de Moto (Device Help)",
+      "brand": "motorola",
+      "level": "green",
+      "description": "App de soporte preinstalada con procesos en caché.",
+      "est_ram_mb": 40,
+      "est_storage_mb": 45
+    },
+    {
+      "package": "com.facebook.system",
+      "label": "Facebook App Installer (Sistema)",
+      "brand": "all",
+      "level": "green",
+      "description": "Servicio oculto que actualiza Facebook y Meta apps sin pasar por Play Store.",
+      "est_ram_mb": 50,
+      "est_storage_mb": 25
+    },
+    {
+      "package": "com.facebook.appmanager",
+      "label": "Facebook App Manager",
+      "brand": "all",
+      "level": "green",
+      "description": "Demonio de Meta siempre activo en segundo plano.",
+      "est_ram_mb": 65,
+      "est_storage_mb": 35
+    },
+    {
+      "package": "com.facebook.services",
+      "label": "Facebook Services",
+      "brand": "all",
+      "level": "green",
+      "description": "Servicio persistente de notificaciones y telemetría de Meta.",
+      "est_ram_mb": 70,
+      "est_storage_mb": 30
+    },
+    {
+      "package": "com.google.android.apps.wellbeing",
+      "label": "Bienestar Digital",
+      "brand": "all",
+      "level": "yellow",
+      "description": "Registra cada segundo que usas cada app. Quitarlo ahorra batería y CPU.",
+      "est_ram_mb": 55,
+      "est_storage_mb": 45
+    },
+    {
+      "package": "com.google.android.projection.gearhead",
+      "label": "Android Auto",
+      "brand": "all",
+      "level": "yellow",
+      "description": "Solo sirve para conectar el teléfono a la pantalla de un auto.",
+      "est_ram_mb": 85,
+      "est_storage_mb": 130
+    },
+    {
+      "package": "com.google.android.apps.tachyon",
+      "label": "Google Meet (Preinstalado)",
+      "brand": "all",
+      "level": "yellow",
+      "description": "App de videollamadas. Puedes quitarla si no haces llamadas por Meet.",
+      "est_ram_mb": 60,
+      "est_storage_mb": 110
+    },
+    {
+      "package": "com.microsoft.appmanager",
+      "label": "Enlace a Windows",
+      "brand": "all",
+      "level": "yellow",
+      "description": "Sincroniza notificaciones con Windows. Quítala si no la usas.",
+      "est_ram_mb": 70,
+      "est_storage_mb": 85
+    }
+  ],
+  "games": [
+    { "package": "com.dts.freefireth", "name": "Free Fire", "icon": "🔥" },
+    { "package": "com.dts.freefiremax", "name": "Free Fire MAX", "icon": "💥" },
+    { "package": "com.activision.callofduty.shooter", "name": "Call of Duty: Mobile", "icon": "🎯" },
+    { "package": "com.tencent.ig", "name": "PUBG Mobile", "icon": "🪖" },
+    { "package": "com.pubg.imobile", "name": "BGMI", "icon": "🪖" },
+    { "package": "com.mobile.legends", "name": "Mobile Legends", "icon": "⚔️" },
+    { "package": "com.supercell.brawlstars", "name": "Brawl Stars", "icon": "⭐" },
+    { "package": "com.roblox.client", "name": "Roblox", "icon": "🧱" },
+    { "package": "com.miHoYo.GenshinImpact", "name": "Genshin Impact", "icon": "✨" },
+    { "package": "jp.konami.pesam", "name": "eFootball", "icon": "⚽" },
+    { "package": "com.kitkagames.fallbuddies", "name": "Stumble Guys", "icon": "🏃" }
+  ]
+}
