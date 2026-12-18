@@ -16,3 +16,11 @@ Optimizador gamer e inteligente para celulares Android (gama baja/media) desde W
 
 ## Compilación automática en la nube
 Al hacer push a GitHub, el workflow `.github/workflows/build.yml` descarga automáticamente `adb.exe` oficial, verifica el código Rust (`cargo check`) y genera un único instalador `.exe` en **Actions → Artifacts**.
+
+## Descargas
+Descarga el último instalador para Windows desde [GitHub Releases](https://github.com/jose-seminario/droidpulse-optimizer/releases).
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+## Licencia
+Este proyecto está licenciado bajo la [Licencia MIT](LICENSE).
