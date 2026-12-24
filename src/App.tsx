@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BookOpen } from "lucide-react";
+import { AlertTriangle, BookOpen, RefreshCw } from "lucide-react";
 import {
   bridge,
   isTauriRuntime,
@@ -45,6 +45,7 @@ export function App() {
 
   const [report, setReport] = useState<RadiographyReport | null>(null);
   const [backups, setBackups] = useState<BackupSnapshot[]>([]);
+  const [disabledApps, setDisabledApps] = useState<string[]>([]);
   const [securityFindings, setSecurityFindings] = useState<SecurityFinding[]>([]);
   const [simulation, setSimulation] = useState<SimulationEstimate | null>(null);
   const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
@@ -68,7 +69,16 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = (msg: string) => {
+  const reportRef = useRef<RadiographyReport | null>(null);
+  const isDemoRef = useRef(false);
+  const selectedGameRef = useRef("");
+  const loadingRef = useRef(false);
+
+  reportRef.current = report;
+  isDemoRef.current = isDemo;
+  selectedGameRef.current = selectedGame;
+
+  const showToast = useCallback((msg: string) => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
@@ -76,40 +86,60 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 5000);
-  };
+    }, 6000);
+  }, []);
 
   const loadDeviceData = useCallback(async () => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     try {
       const rep = await bridge.getRadiography();
       setReport(rep);
       setRulesVersion(rep.dbVersion);
-      if (!selectedGame && rep.games.length > 0) {
+      if (!selectedGameRef.current && rep.games.length > 0) {
         setSelectedGame(rep.games[0].package);
       }
-      const [bkp, sec, net] = await Promise.all([
+      const [bkp, disabled, net] = await Promise.all([
         bridge.listBackups(rep.serial),
-        bridge.scanSecurity(rep.serial),
+        bridge.listDisabledApps(rep.serial).catch(() => [] as string[]),
         bridge.getNetworkStatus(rep.serial),
       ]);
       setBackups(bkp);
-      setSecurityFindings(sec);
+      setDisabledApps(disabled);
       setNetworkStatus(net);
     } catch (e) {
       showToast(String(e));
+    } finally {
+      loadingRef.current = false;
     }
-  }, [selectedGame]);
+  }, [showToast]);
 
-  const pollConnection = useCallback(async () => {
-    const state = await bridge.checkConnection();
-    setConnection(state);
-    if (state.status === "ready" && !report) {
-      await loadDeviceData();
-    } else if (state.status !== "ready" && report && !isDemo) {
-      setReport(null);
-      setTurboState(null);
-    }
-  }, [loadDeviceData, report, isDemo]);
+  const pollConnection = useCallback(
+    async (force = false) => {
+      try {
+        const state = await bridge.checkConnection(force);
+        setConnection(state);
+        if (state.status === "ready" && (!reportRef.current || force)) {
+          await loadDeviceData();
+          if (state.serial) {
+            bridge
+              .scanSecurity(state.serial)
+              .then(setSecurityFindings)
+              .catch(() => {});
+          }
+        } else if (state.status !== "ready" && reportRef.current && !isDemoRef.current) {
+          setReport(null);
+          setTurboState(null);
+          setDisabledApps([]);
+          setSecurityFindings([]);
+          setPingReport(null);
+        }
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [loadDeviceData, showToast]
+  );
 
   useEffect(() => {
     if (
@@ -119,23 +149,39 @@ export function App() {
     ) {
       setDemoConnected(true);
       setIsDemo(true);
+      isDemoRef.current = true;
     }
   }, []);
 
   useEffect(() => {
-    void pollConnection();
+    void pollConnection(false);
     const id = setInterval(() => {
-      void pollConnection();
-    }, 1800);
+      void pollConnection(false);
+    }, 2500);
     return () => clearInterval(id);
   }, [pollConnection]);
 
   const handleStartDemo = async () => {
     setDemoConnected(true);
     setIsDemo(true);
-    const state = await bridge.checkConnection();
+    isDemoRef.current = true;
+    const state = await bridge.checkConnection(false);
     setConnection(state);
     await loadDeviceData();
+    if (state.serial) {
+      const sec = await bridge.scanSecurity(state.serial);
+      setSecurityFindings(sec);
+    }
+  };
+
+  const handleRefreshTelemetry = async () => {
+    setBusy(true);
+    try {
+      await loadDeviceData();
+      showToast("Lecturas actualizadas desde el teléfono.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSimulate = async (packages: string[]) => {
@@ -157,7 +203,27 @@ export function App() {
     setSimulation(null);
     try {
       const res = await bridge.applyCleanup(report.serial, packages);
-      setCleanupResult(res);
+      if (res.removed.length > 0) {
+        setCleanupResult(res);
+      } else if (res.failed.length > 0) {
+        showToast(`No se pudo limpiar ninguna app: ${res.failed.slice(0, 2).join(" | ")}`);
+      } else {
+        showToast("No hubo cambios que aplicar.");
+      }
+      await loadDeviceData();
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnableApp = async (pkg: string) => {
+    if (!report) return;
+    setBusy(true);
+    try {
+      const msg = await bridge.enableApp(report.serial, pkg);
+      showToast(msg);
       await loadDeviceData();
     } catch (e) {
       showToast(String(e));
@@ -175,7 +241,7 @@ export function App() {
         .map((a) => a.package);
       const res = await bridge.boostRam(report.serial, targets);
       showToast(
-        `RAM liberada: +${Math.round(res.ramGainedMb)} MB disponibles (${res.pausedApps.length} procesos detenidos).`
+        `RAM liberada: +${Math.round(res.ramGainedMb)} MB disponibles (${res.pausedApps.length} apps detenidas).`
       );
       await loadDeviceData();
     } catch (e) {
@@ -249,7 +315,11 @@ export function App() {
         pausePackages
       );
       setTurboState(res);
-      showToast("Modo Juego Turbo activado.");
+      showToast(
+        res.warnings.length > 0
+          ? `Modo Juego activo con avisos: ${res.warnings[0]}`
+          : "Modo Juego Turbo activado."
+      );
       await loadDeviceData();
     } catch (e) {
       showToast(String(e));
@@ -264,7 +334,8 @@ export function App() {
     try {
       const msg = await bridge.deactivateGameTurbo(
         report.serial,
-        turboState.pausedApps
+        turboState.pausedApps,
+        turboState.backupId
       );
       setTurboState(null);
       showToast(msg);
@@ -306,7 +377,11 @@ export function App() {
         keepWifiAwake
       );
       setNetworkStatus(res.status);
-      showToast(res.message);
+      showToast(
+        res.warnings.length > 0
+          ? `${res.message} ${res.warnings[0]}`
+          : res.message
+      );
     } catch (e) {
       showToast(String(e));
     } finally {
@@ -332,11 +407,15 @@ export function App() {
     try {
       const res = await fetch(REMOTE_RULES_URL);
       if (!res.ok) throw new Error("Sin conexión al catálogo remoto");
-      const json = (await res.json()) as { version?: string };
-      if (json.version) setRulesVersion(json.version);
-      showToast(`Reglas actualizadas a v${json.version ?? rulesVersion}`);
-    } catch {
-      showToast(`Catálogo local integrado v${rulesVersion} activo.`);
+      const rawJson = await res.text();
+      const savedVersion = await bridge.saveRemoteRules(rawJson);
+      setRulesVersion(savedVersion);
+      showToast(`Reglas actualizadas y guardadas: v${savedVersion}`);
+      if (reportRef.current) {
+        await loadDeviceData();
+      }
+    } catch (e) {
+      showToast(`No se pudo actualizar (${String(e)}). Sigue activo v${rulesVersion}.`);
     }
   };
 
@@ -346,7 +425,7 @@ export function App() {
         <ConnectionScreen
           connection={connection}
           onStartDemo={() => void handleStartDemo()}
-          onForceRefresh={() => void pollConnection()}
+          onForceRefresh={() => void pollConnection(true)}
           onOpenGuide={() => setShowGuide(true)}
         />
         {showGuide && <GuideModal onClose={() => setShowGuide(false)} />}
@@ -378,7 +457,7 @@ export function App() {
     mascotMessage =
       securityFindings.length > 0
         ? `Atención: detectamos ${securityFindings.length} apps externas con permisos sensibles.`
-        : "Sin apps de riesgo detectadas fuera de Play Store.";
+        : "Sin apps de riesgo detectadas fuera de tiendas oficiales.";
   } else if (activeTab === "turbo") {
     mascotMood = "turbo";
     mascotMessage =
@@ -424,6 +503,29 @@ export function App() {
           </button>
         </div>
 
+        {connection.xiaomiSecurityMissing && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/45 bg-amber-500/10 px-4 py-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div>
+                <p className="text-xs font-bold text-amber-200">
+                  Xiaomi / HyperOS: falta permiso de Ajustes de seguridad
+                </p>
+                <p className="text-xs text-slate-300">
+                  En tu celular activa <strong>Opciones de desarrollador → Depuración USB (Ajustes de seguridad)</strong> para poder usar Red y Modo Juego.
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => void pollConnection(true)}
+              className="btn-tactile inline-flex shrink-0 items-center gap-1.5 rounded border border-amber-400/60 bg-amber-400 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Reverificar
+            </button>
+          </div>
+        )}
+
         {toast && (
           <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300">
             {toast}
@@ -436,6 +538,7 @@ export function App() {
             appMode={appMode}
             boostingRam={busy}
             onBoostRam={() => void handleBoostRam()}
+            onRefresh={() => void handleRefreshTelemetry()}
             onGoToCleaner={() => setActiveTab("cleaner")}
             onGoToNetwork={() => setActiveTab("network")}
             onSelectGame={(pkg) => {
@@ -448,17 +551,20 @@ export function App() {
         {activeTab === "cleaner" && (
           <TrafficLightCleaner
             apps={report.apps}
+            disabledApps={disabledApps}
             appMode={appMode}
             busy={busy}
             simulation={simulation}
             onSimulate={(pkgs) => void handleSimulate(pkgs)}
             onClean={(pkgs) => void handleClean(pkgs)}
+            onEnableApp={(pkg) => void handleEnableApp(pkg)}
           />
         )}
 
         {activeTab === "network" && (
           <NetworkOptimizer
             games={report.games}
+            userPackages={report.userPackages}
             selectedGame={selectedGame}
             onSelectGame={setSelectedGame}
             networkStatus={networkStatus}
@@ -476,6 +582,7 @@ export function App() {
         {activeTab === "turbo" && (
           <GameTurboMode
             games={report.games}
+            userPackages={report.userPackages}
             apps={report.apps}
             selectedGame={selectedGame}
             onSelectGame={setSelectedGame}

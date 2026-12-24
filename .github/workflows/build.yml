@@ -51,9 +51,11 @@ jobs:
       - name: Build frontend before Rust check
         run: npm run build
 
-      - name: Rust check
+      - name: Rust check & unit tests
         working-directory: src-tauri
-        run: cargo check
+        run: |
+          cargo test --lib
+          cargo check
 
       - name: Build Tauri NSIS Installer
         run: npx tauri build --bundles nsis

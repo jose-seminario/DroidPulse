@@ -1,6 +1,6 @@
 [package]
 name = "droidpulse-optimizer"
-version = "1.0.2"
+version = "1.1.0"
 description = "Optimizador gamer inteligente para Android por ADB sin Root"
 authors = ["DroidPulse"]
 edition = "2021"

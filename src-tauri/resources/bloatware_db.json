@@ -220,6 +220,12 @@
     { "package": "com.roblox.client", "name": "Roblox", "icon": "🧱" },
     { "package": "com.miHoYo.GenshinImpact", "name": "Genshin Impact", "icon": "✨" },
     { "package": "jp.konami.pesam", "name": "eFootball", "icon": "⚽" },
-    { "package": "com.kitkagames.fallbuddies", "name": "Stumble Guys", "icon": "🏃" }
+    { "package": "com.kitkagames.fallbuddies", "name": "Stumble Guys", "icon": "🏃" },
+    { "package": "com.mojang.minecraftpe", "name": "Minecraft", "icon": "⛏️" },
+    { "package": "com.supercell.clashroyale", "name": "Clash Royale", "icon": "👑" },
+    { "package": "com.supercell.clashofclans", "name": "Clash of Clans", "icon": "🏰" },
+    { "package": "com.riotgames.league.wildrift", "name": "Wild Rift", "icon": "🗡️" },
+    { "package": "com.levelinfinite.sgameGlobal", "name": "Honor of Kings", "icon": "🏆" },
+    { "package": "com.innersloth.spacemafia", "name": "Among Us", "icon": "🚀" }
   ]
 }

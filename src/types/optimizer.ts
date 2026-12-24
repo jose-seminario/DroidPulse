@@ -76,6 +76,7 @@ export interface RadiographyReport {
   metrics: LiveMetrics;
   apps: ClassifiedApp[];
   games: InstalledGame[];
+  userPackages: string[];
   greenCount: number;
   yellowCount: number;
   redCount: number;
@@ -105,6 +106,7 @@ export interface SimulationEstimate {
   blockedCount: number;
   estRamMb: number;
   estStorageMb: number;
+  unknownEstimateCount: number;
   warnings: string[];
 }
 
@@ -135,6 +137,7 @@ export interface GameTurboResult {
   compiledGame: boolean;
   pausedApps: string[];
   backupId: string;
+  warnings: string[];
 }
 
 export interface NetworkStatus {
@@ -157,5 +160,6 @@ export interface PingReport {
 export interface NetworkBoostResult {
   status: NetworkStatus;
   whitelistedGame?: string | null;
+  warnings: string[];
   message: string;
 }

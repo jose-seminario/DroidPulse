@@ -115,7 +115,7 @@ export const ShareResultModal: React.FC<ShareResultModalProps> = ({
     ctx.fillText("Listo para Free Fire, COD Mobile y PUBG", 54, 748);
     ctx.fillStyle = "#64748B";
     ctx.font = "18px 'JetBrains Mono', monospace";
-    ctx.fillText("github.com/droidpulse • Built with Rust + Tauri", 54, 786);
+    ctx.fillText("github.com/jose-seminario/droidpulse-optimizer", 54, 786);
   }, [result, deviceName, gainedDisplay]);
 
   const handleDownload = () => {
@@ -151,9 +151,21 @@ export const ShareResultModal: React.FC<ShareResultModalProps> = ({
             </h2>
             <p className="text-xs text-slate-400 tabular-nums">
               {gainedDisplay} de RAM libre • {result.removed.length} apps limpiadas
+              {result.failed.length > 0 ? ` • ${result.failed.length} fallaron` : ""}
             </p>
           </div>
         </div>
+
+        {result.failed.length > 0 && (
+          <div className="mb-3 rounded border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+            <p className="font-semibold">No se pudieron modificar:</p>
+            <ul className="mt-1 max-h-20 list-disc overflow-y-auto pl-4 font-mono">
+              {result.failed.map((f, idx) => (
+                <li key={idx}>{f}</li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         <div className="overflow-hidden rounded border border-[#222834] bg-[#0A0C10]">
           <canvas

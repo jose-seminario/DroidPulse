@@ -1,6 +1,8 @@
+use crate::safety::{is_valid_endpoint, is_valid_serial};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "windows")]
@@ -21,6 +23,18 @@ pub struct ConnectionState {
     pub xiaomi_security_missing: bool,
     pub lock_warnings: Vec<String>,
     pub message: String,
+}
+
+static CACHED_READY_STATE: OnceLock<Mutex<Option<ConnectionState>>> = OnceLock::new();
+
+fn state_cache() -> &'static Mutex<Option<ConnectionState>> {
+    CACHED_READY_STATE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_connection_cache() {
+    if let Ok(mut guard) = state_cache().lock() {
+        *guard = None;
+    }
 }
 
 pub fn resolve_adb_path(app: &AppHandle) -> PathBuf {
@@ -48,7 +62,7 @@ pub fn resolve_adb_path(app: &AppHandle) -> PathBuf {
     PathBuf::from("adb")
 }
 
-pub fn run_adb_raw(app: &AppHandle, args: &[&str]) -> Result<String, String> {
+pub fn run_adb_raw_with_status(app: &AppHandle, args: &[&str]) -> Result<(String, String, bool), String> {
     let adb_path = resolve_adb_path(app);
     let mut cmd = Command::new(&adb_path);
     cmd.args(args);
@@ -68,19 +82,26 @@ pub fn run_adb_raw(app: &AppHandle, args: &[&str]) -> Result<String, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((stdout, stderr, output.status.success()))
+}
 
-    if output.status.success() {
+pub fn run_adb_raw(app: &AppHandle, args: &[&str]) -> Result<String, String> {
+    let (stdout, stderr, ok) = run_adb_raw_with_status(app, args)?;
+    if ok {
         Ok(stdout)
     } else if !stderr.is_empty() {
         Err(stderr)
     } else if !stdout.is_empty() {
         Err(stdout)
     } else {
-        Err(format!("ADB falló con código {:?}", output.status.code()))
+        Err("ADB devolvió un error sin detalle.".into())
     }
 }
 
 pub fn run_adb_device(app: &AppHandle, serial: &str, args: &[&str]) -> Result<String, String> {
+    if !is_valid_serial(serial) {
+        return Err("Serial de dispositivo inválido.".into());
+    }
     let mut full_args = Vec::with_capacity(args.len() + 2);
     full_args.push("-s");
     full_args.push(serial);
@@ -88,21 +109,66 @@ pub fn run_adb_device(app: &AppHandle, serial: &str, args: &[&str]) -> Result<St
     run_adb_raw(app, &full_args)
 }
 
+pub fn run_adb_device_with_status(
+    app: &AppHandle,
+    serial: &str,
+    args: &[&str],
+) -> Result<(String, String, bool), String> {
+    if !is_valid_serial(serial) {
+        return Err("Serial de dispositivo inválido.".into());
+    }
+    let mut full_args = Vec::with_capacity(args.len() + 2);
+    full_args.push("-s");
+    full_args.push(serial);
+    full_args.extend_from_slice(args);
+    run_adb_raw_with_status(app, &full_args)
+}
+
 pub fn run_shell(app: &AppHandle, serial: &str, shell_cmd: &str) -> Result<String, String> {
     run_adb_device(app, serial, &["shell", shell_cmd])
 }
 
+pub fn run_shell_args(app: &AppHandle, serial: &str, args: &[&str]) -> Result<String, String> {
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push("shell");
+    full_args.extend_from_slice(args);
+    run_adb_device(app, serial, &full_args)
+}
+
 fn get_prop(app: &AppHandle, serial: &str, prop: &str) -> String {
-    run_adb_device(app, serial, &["shell", "getprop", prop])
+    run_shell_args(app, serial, &["getprop", prop])
         .unwrap_or_default()
         .trim()
         .to_string()
 }
 
-pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
+pub fn parse_adb_devices_output(devices_out: &str) -> Option<(String, String)> {
+    let mut fallback: Option<(String, String)> = None;
+    for line in devices_out.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let serial = parts[0].to_string();
+            let state = parts[1].to_string();
+            if state == "device" {
+                return Some((serial, state));
+            }
+            if fallback.is_none() {
+                fallback = Some((serial, state));
+            }
+        }
+    }
+    fallback
+}
+
+pub fn check_connection_status(app: &AppHandle, force_recheck: bool) -> ConnectionState {
     let devices_out = match run_adb_raw(app, &["devices"]) {
         Ok(out) => out,
         Err(err) if err.starts_with("ADB_NOT_FOUND") => {
+            invalidate_connection_cache();
             return ConnectionState {
                 status: "no_adb".into(),
                 serial: None,
@@ -116,6 +182,7 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
             };
         }
         Err(err) => {
+            invalidate_connection_cache();
             return ConnectionState {
                 status: "disconnected".into(),
                 serial: None,
@@ -130,27 +197,8 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
         }
     };
 
-    let mut found: Option<(String, String)> = None;
-    for line in devices_out.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let serial = parts[0].to_string();
-            let state = parts[1].to_string();
-            if state == "device" {
-                found = Some((serial, state));
-                break;
-            }
-            if found.is_none() {
-                found = Some((serial, state));
-            }
-        }
-    }
-
-    let Some((serial, state)) = found else {
+    let Some((serial, state)) = parse_adb_devices_output(&devices_out) else {
+        invalidate_connection_cache();
         return ConnectionState {
             status: "disconnected".into(),
             serial: None,
@@ -164,9 +212,10 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
         };
     };
 
-    let is_wireless = serial.contains(':');
+    let is_wireless = serial.contains(':') || serial.contains("_adb-tls-connect");
 
     if state == "unauthorized" {
+        invalidate_connection_cache();
         return ConnectionState {
             status: "unauthorized".into(),
             serial: Some(serial),
@@ -181,6 +230,7 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
     }
 
     if state != "device" {
+        invalidate_connection_cache();
         return ConnectionState {
             status: "offline".into(),
             serial: Some(serial),
@@ -192,6 +242,18 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
             lock_warnings: vec![],
             message: "El teléfono aparece desconectado o cargando. Cambia el modo USB a 'Transferencia de archivos'.".into(),
         };
+    }
+
+    // Return cached metadata when polling the same connected device so we do NOT spam
+    // getprop/dumpsys/settings-put every 2 seconds on the phone (especially on Xiaomi).
+    if !force_recheck {
+        if let Ok(guard) = state_cache().lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.status == "ready" && cached.serial.as_deref() == Some(serial.as_str()) {
+                    return cached.clone();
+                }
+            }
+        }
     }
 
     let brand_raw = get_prop(app, &serial, "ro.product.brand");
@@ -209,22 +271,26 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
     }
 
     // Check Device Owner / MDM lock
-    if let Ok(dpm) = run_shell(app, &serial, "dumpsys device_policy | grep -i 'Device Owner'") {
-        if dpm.contains("ComponentInfo") {
-            lock_warnings.push("Bloqueo empresarial/MDM (Device Owner) activo en este equipo.".into());
+    if let Ok(dpm) = run_shell(app, &serial, "dumpsys device_policy") {
+        if dpm
+            .lines()
+            .any(|l| l.to_lowercase().contains("device owner") && l.contains("ComponentInfo"))
+        {
+            lock_warnings
+                .push("Bloqueo empresarial/MDM (Device Owner) activo en este equipo.".into());
         }
     }
 
-    // Check Xiaomi extra security permission for modifying settings via ADB
+    // Check Xiaomi extra security permission ONCE per connection (or on explicit recheck)
     let mut xiaomi_security_missing = false;
     if brand_lower.contains("xiaomi")
         || brand_lower.contains("redmi")
         || brand_lower.contains("poco")
     {
-        let current_scale = run_shell(
+        let current_scale = run_shell_args(
             app,
             &serial,
-            "settings get global window_animation_scale",
+            &["settings", "get", "global", "window_animation_scale"],
         )
         .unwrap_or_else(|_| "1.0".into());
         let val = if current_scale.trim().parse::<f32>().is_ok() {
@@ -232,11 +298,10 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
         } else {
             "1.0"
         };
-        // Non-destructive no-op write to detect missing "USB debugging (Security settings)"
-        let test_write = run_shell(
+        let test_write = run_shell_args(
             app,
             &serial,
-            &format!("settings put global window_animation_scale {}", val),
+            &["settings", "put", "global", "window_animation_scale", val],
         );
         if test_write.is_err() {
             xiaomi_security_missing = true;
@@ -247,50 +312,95 @@ pub fn check_connection_status(app: &AppHandle) -> ConnectionState {
         }
     }
 
-    ConnectionState {
+    let ready = ConnectionState {
         status: "ready".into(),
         serial: Some(serial),
-        brand: Some(brand_raw),
-        model: Some(if model.is_empty() {
+        brand: Some(if brand_raw.is_empty() {
             "Android".into()
+        } else {
+            brand_raw
+        }),
+        model: Some(if model.is_empty() {
+            "Dispositivo".into()
         } else {
             model
         }),
-        android_version: Some(android_version),
+        android_version: Some(if android_version.is_empty() {
+            "?".into()
+        } else {
+            android_version
+        }),
         is_wireless,
         xiaomi_security_missing,
         lock_warnings,
         message: "TELÉFONO LISTO".into(),
+    };
+
+    if let Ok(mut guard) = state_cache().lock() {
+        *guard = Some(ready.clone());
     }
+
+    ready
 }
 
 pub fn wireless_pair(app: &AppHandle, address: &str, code: &str) -> Result<String, String> {
     let addr = address.trim();
     let pin = code.trim();
-    let valid_addr = addr.contains(':')
-        && addr
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':');
     let valid_pin = pin.len() >= 4 && pin.len() <= 8 && pin.chars().all(|c| c.is_ascii_digit());
-    if !valid_addr || !valid_pin {
-        return Err("Ingresa IP:Puerto válido (ej. 192.168.1.50:37123) y el código numérico de 6 dígitos.".into());
+    if !is_valid_endpoint(addr) || !valid_pin {
+        return Err(
+            "Ingresa IP:Puerto válido (ej. 192.168.1.50:37123) y el código numérico de 6 dígitos."
+                .into(),
+        );
     }
-    run_adb_raw(app, &["pair", addr, pin])
+    let out = run_adb_raw(app, &["pair", addr, pin])?;
+    if out.to_lowercase().contains("failed") || out.to_lowercase().contains("error") {
+        Err(out)
+    } else {
+        Ok(out)
+    }
 }
 
 pub fn wireless_connect(app: &AppHandle, address: &str) -> Result<String, String> {
     let addr = address.trim();
-    let valid_addr = addr.contains(':')
-        && addr
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':');
-    if !valid_addr {
+    if !is_valid_endpoint(addr) {
         return Err("Ingresa IP:Puerto válido (ej. 192.168.1.50:41234).".into());
     }
+    invalidate_connection_cache();
     let out = run_adb_raw(app, &["connect", addr])?;
-    if out.to_lowercase().contains("failed") || out.to_lowercase().contains("cannot") {
+    let lower = out.to_lowercase();
+    if lower.contains("failed") || lower.contains("cannot") || lower.contains("refused") {
         Err(out)
     } else {
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_adb_devices_preferring_ready() {
+        let out = "List of devices attached\n* daemon started successfully\n12345\tunauthorized\nR58N9999\tdevice\n";
+        assert_eq!(
+            parse_adb_devices_output(out),
+            Some(("R58N9999".into(), "device".into()))
+        );
+    }
+
+    #[test]
+    fn parses_adb_devices_unauthorized_fallback() {
+        let out = "List of devices attached\n12345\tunauthorized\n";
+        assert_eq!(
+            parse_adb_devices_output(out),
+            Some(("12345".into(), "unauthorized".into()))
+        );
+    }
+
+    #[test]
+    fn parses_adb_devices_empty() {
+        let out = "List of devices attached\n\n";
+        assert_eq!(parse_adb_devices_output(out), None);
     }
 }

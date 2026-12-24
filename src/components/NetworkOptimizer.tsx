@@ -8,6 +8,7 @@ import type {
 
 interface NetworkOptimizerProps {
   games: InstalledGame[];
+  userPackages: string[];
   selectedGame: string;
   onSelectGame: (pkg: string) => void;
   networkStatus: NetworkStatus;
@@ -59,6 +60,7 @@ const PING_HOSTS = [
 
 export const NetworkOptimizer: React.FC<NetworkOptimizerProps> = ({
   games,
+  userPackages,
   selectedGame,
   onSelectGame,
   networkStatus,
@@ -145,7 +147,7 @@ export const NetworkOptimizer: React.FC<NetworkOptimizerProps> = ({
                   Bloquear tráfico de fondo (`netpolicy`)
                 </p>
                 <p className="text-[11px] text-slate-500">
-                  Impide que actualizaciones y redes sociales roben ancho de banda; añade tu juego a la lista blanca.
+                  Aplica en datos móviles / redes medidas (`netpolicy`) para que otras apps no consuman en segundo plano; tu juego queda en whitelist.
                 </p>
               </div>
               <input
@@ -156,7 +158,7 @@ export const NetworkOptimizer: React.FC<NetworkOptimizerProps> = ({
               />
             </label>
 
-            {restrictBg && games.length > 0 && (
+            {restrictBg && (games.length > 0 || userPackages.length > 0) && (
               <div className="rounded border border-[#222834] bg-[#0B0E13] px-3 py-2">
                 <label className="block text-[11px] font-semibold text-slate-400">
                   Juego con paso libre (Whitelist):
@@ -166,11 +168,19 @@ export const NetworkOptimizer: React.FC<NetworkOptimizerProps> = ({
                   onChange={(e) => onSelectGame(e.target.value)}
                   className="mt-1 w-full rounded border border-[#252C38] bg-[#11151C] px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
                 >
+                  <option value="">Ninguno seleccionado</option>
                   {games.map((g) => (
                     <option key={g.package} value={g.package}>
                       {g.name} ({g.package})
                     </option>
                   ))}
+                  {userPackages
+                    .filter((pkg) => !games.some((g) => g.package === pkg))
+                    .map((pkg) => (
+                      <option key={pkg} value={pkg}>
+                        {pkg}
+                      </option>
+                    ))}
                 </select>
               </div>
             )}

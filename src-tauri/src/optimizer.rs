@@ -1,6 +1,8 @@
-use crate::adb::run_shell;
-use crate::safety::{assert_safe_to_modify, is_valid_package_name};
-use crate::telemetry::{get_dynamic_protected_packages, load_database, read_live_metrics};
+use crate::adb::run_shell_args;
+use crate::safety::{
+    assert_safe_to_modify, is_valid_backup_id, is_valid_package_name, is_valid_serial,
+};
+use crate::telemetry::{get_dynamic_protected_packages, load_database, read_live_metrics_with_map};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +23,18 @@ pub struct BackupSnapshot {
     pub prev_anim_window: String,
     pub prev_anim_transition: String,
     pub prev_anim_animator: String,
+    #[serde(default)]
+    pub restore_display: Option<bool>,
+    #[serde(default)]
+    pub restore_network: Option<bool>,
+    #[serde(default)]
+    pub prev_private_dns_mode: Option<String>,
+    #[serde(default)]
+    pub prev_private_dns_host: Option<String>,
+    #[serde(default)]
+    pub prev_restrict_background: Option<bool>,
+    #[serde(default)]
+    pub prev_wifi_sleep_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +44,7 @@ pub struct SimulationEstimate {
     pub blocked_count: usize,
     pub est_ram_mb: u32,
     pub est_storage_mb: u32,
+    pub unknown_estimate_count: usize,
     pub warnings: Vec<String>,
 }
 
@@ -66,6 +81,7 @@ pub struct GameTurboResult {
     pub compiled_game: bool,
     pub paused_apps: Vec<String>,
     pub backup_id: String,
+    pub warnings: Vec<String>,
 }
 
 fn backups_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -78,23 +94,98 @@ fn backups_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn dedup_packages(packages: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for pkg in packages {
+        if seen.insert(pkg.clone()) {
+            out.push(pkg);
+        }
+    }
+    out
+}
+
 pub fn create_backup(
     app: &AppHandle,
     serial: &str,
     label: &str,
     packages: Vec<String>,
+    restore_display: bool,
+    restore_network: bool,
 ) -> Result<BackupSnapshot, String> {
-    let id = format!("bkp_{}", Utc::now().format("%Y%m%d_%H%M%S"));
-    let prev_wm_size = run_shell(app, serial, "wm size").unwrap_or_default();
-    let prev_wm_density = run_shell(app, serial, "wm density").unwrap_or_default();
-    let prev_anim_window = run_shell(app, serial, "settings get global window_animation_scale")
-        .unwrap_or_else(|_| "1.0".into());
-    let prev_anim_transition =
-        run_shell(app, serial, "settings get global transition_animation_scale")
-            .unwrap_or_else(|_| "1.0".into());
-    let prev_anim_animator =
-        run_shell(app, serial, "settings get global animator_duration_scale")
-            .unwrap_or_else(|_| "1.0".into());
+    let id = format!("bkp_{}", Utc::now().format("%Y%m%d_%H%M%S_%3f"));
+    let prev_wm_size = if restore_display {
+        run_shell_args(app, serial, &["wm", "size"]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let prev_wm_density = if restore_display {
+        run_shell_args(app, serial, &["wm", "density"]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let prev_anim_window = if restore_display {
+        run_shell_args(
+            app,
+            serial,
+            &["settings", "get", "global", "window_animation_scale"],
+        )
+        .unwrap_or_else(|_| "1.0".into())
+    } else {
+        "1.0".into()
+    };
+    let prev_anim_transition = if restore_display {
+        run_shell_args(
+            app,
+            serial,
+            &["settings", "get", "global", "transition_animation_scale"],
+        )
+        .unwrap_or_else(|_| "1.0".into())
+    } else {
+        "1.0".into()
+    };
+    let prev_anim_animator = if restore_display {
+        run_shell_args(
+            app,
+            serial,
+            &["settings", "get", "global", "animator_duration_scale"],
+        )
+        .unwrap_or_else(|_| "1.0".into())
+    } else {
+        "1.0".into()
+    };
+
+    let (prev_private_dns_mode, prev_private_dns_host, prev_restrict_background, prev_wifi_sleep_policy) =
+        if restore_network {
+            let mode = run_shell_args(
+                app,
+                serial,
+                &["settings", "get", "global", "private_dns_mode"],
+            )
+            .ok();
+            let host = run_shell_args(
+                app,
+                serial,
+                &["settings", "get", "global", "private_dns_specifier"],
+            )
+            .ok();
+            let restrict = run_shell_args(
+                app,
+                serial,
+                &["cmd", "netpolicy", "get", "restrict-background"],
+            )
+            .ok()
+            .map(|r| r.to_lowercase().contains("enabled"));
+            let wifi = run_shell_args(
+                app,
+                serial,
+                &["settings", "get", "global", "wifi_sleep_policy"],
+            )
+            .ok();
+            (mode, host, restrict, wifi)
+        } else {
+            (None, None, None, None)
+        };
 
     let snapshot = BackupSnapshot {
         id: id.clone(),
@@ -107,6 +198,12 @@ pub fn create_backup(
         prev_anim_window,
         prev_anim_transition,
         prev_anim_animator,
+        restore_display: Some(restore_display),
+        restore_network: Some(restore_network),
+        prev_private_dns_mode,
+        prev_private_dns_host,
+        prev_restrict_background,
+        prev_wifi_sleep_policy,
     };
 
     let path = backups_dir(app)?.join(format!("{}.json", id));
@@ -116,6 +213,9 @@ pub fn create_backup(
 }
 
 pub fn list_backups(app: &AppHandle, serial: &str) -> Result<Vec<BackupSnapshot>, String> {
+    if !is_valid_serial(serial) {
+        return Err("Serial de dispositivo inválido.".into());
+    }
     let dir = backups_dir(app)?;
     let mut list = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -135,73 +235,220 @@ pub fn list_backups(app: &AppHandle, serial: &str) -> Result<Vec<BackupSnapshot>
     Ok(list)
 }
 
-pub fn restore_backup(app: &AppHandle, serial: &str, backup_id: &str) -> Result<String, String> {
+fn load_backup_verified(
+    app: &AppHandle,
+    serial: &str,
+    backup_id: &str,
+) -> Result<BackupSnapshot, String> {
+    if !is_valid_serial(serial) {
+        return Err("Serial de dispositivo inválido.".into());
+    }
+    if !is_valid_backup_id(backup_id) {
+        return Err("ID de respaldo inválido.".into());
+    }
     let path = backups_dir(app)?.join(format!("{}.json", backup_id));
     let raw = fs::read_to_string(&path)
         .map_err(|_| "No se encontró el archivo de respaldo solicitado.".to_string())?;
     let snap: BackupSnapshot = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-
-    let mut restored_count = 0usize;
-    for pkg in &snap.modified_packages {
-        let install_cmd = format!("cmd package install-existing {}", pkg);
-        if run_shell(app, serial, &install_cmd).is_ok() {
-            restored_count += 1;
-        }
-        let _ = run_shell(app, serial, &format!("pm enable {}", pkg));
-        let _ = run_shell(
-            app,
-            serial,
-            &format!("cmd appops set {} RUN_IN_BACKGROUND allow", pkg),
-        );
-        let _ = run_shell(
-            app,
-            serial,
-            &format!("am set-standby-bucket {} active", pkg),
-        );
+    if snap.serial != serial {
+        return Err("Este respaldo pertenece a otro dispositivo.".into());
     }
+    Ok(snap)
+}
 
+fn restore_display_from_snapshot(app: &AppHandle, serial: &str, snap: &BackupSnapshot) {
     let anim_w = parse_anim_scale(&snap.prev_anim_window);
     let anim_t = parse_anim_scale(&snap.prev_anim_transition);
     let anim_a = parse_anim_scale(&snap.prev_anim_animator);
 
     if let Some((w, h)) = parse_override_size_pair(&snap.prev_wm_size) {
-        let _ = run_shell(app, serial, &format!("wm size {}x{}", w, h));
+        let dim = format!("{}x{}", w, h);
+        let _ = run_shell_args(app, serial, &["wm", "size", &dim]);
     } else {
-        let _ = run_shell(app, serial, "wm size reset");
+        let _ = run_shell_args(app, serial, &["wm", "size", "reset"]);
     }
 
     if let Some(d) = parse_override_density(&snap.prev_wm_density) {
-        let _ = run_shell(app, serial, &format!("wm density {}", d));
+        let ds = d.to_string();
+        let _ = run_shell_args(app, serial, &["wm", "density", &ds]);
     } else {
-        let _ = run_shell(app, serial, "wm density reset");
+        let _ = run_shell_args(app, serial, &["wm", "density", "reset"]);
     }
-    let _ = run_shell(
-        app,
-        serial,
-        &format!("settings put global window_animation_scale {}", anim_w),
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        &format!("settings put global transition_animation_scale {}", anim_t),
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        &format!("settings put global animator_duration_scale {}", anim_a),
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global private_dns_mode opportunistic",
-    );
-    let _ = run_shell(app, serial, "cmd netpolicy set restrict-background false");
-    let _ = run_shell(app, serial, "settings put global wifi_sleep_policy 0");
 
-    Ok(format!(
-        "¡Todo restaurado! Se recuperaron {} apps, pantalla y configuración de red original.",
-        restored_count
-    ))
+    let _ = run_shell_args(
+        app,
+        serial,
+        &["settings", "put", "global", "window_animation_scale", &anim_w],
+    );
+    let _ = run_shell_args(
+        app,
+        serial,
+        &[
+            "settings",
+            "put",
+            "global",
+            "transition_animation_scale",
+            &anim_t,
+        ],
+    );
+    let _ = run_shell_args(
+        app,
+        serial,
+        &[
+            "settings",
+            "put",
+            "global",
+            "animator_duration_scale",
+            &anim_a,
+        ],
+    );
+}
+
+pub fn restore_backup(app: &AppHandle, serial: &str, backup_id: &str) -> Result<String, String> {
+    let snap = load_backup_verified(app, serial, backup_id)?;
+
+    let mut restored_count = 0usize;
+    let mut failed_pkgs = Vec::new();
+    for pkg in &snap.modified_packages {
+        if !is_valid_package_name(pkg) {
+            failed_pkgs.push(format!("{} (nombre inválido)", pkg));
+            continue;
+        }
+        let mut ok_any = false;
+        if let Ok(out) = run_shell_args(app, serial, &["cmd", "package", "install-existing", pkg]) {
+            let lower = out.to_lowercase();
+            if lower.contains("installed") && !lower.contains("doesn't exist") {
+                ok_any = true;
+            }
+        }
+        if let Ok(out) = run_shell_args(app, serial, &["pm", "enable", pkg]) {
+            if out.to_lowercase().contains("enabled") {
+                ok_any = true;
+            }
+        }
+        let _ = run_shell_args(
+            app,
+            serial,
+            &["cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow"],
+        );
+        let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", pkg, "active"]);
+        if ok_any {
+            restored_count += 1;
+        } else {
+            failed_pkgs.push(pkg.clone());
+        }
+    }
+
+    // Only restore display/network if this snapshot actually recorded them.
+    let should_restore_display = snap.restore_display.unwrap_or(true);
+    if should_restore_display {
+        restore_display_from_snapshot(app, serial, &snap);
+    }
+
+    if snap.restore_network.unwrap_or(false) {
+        if let Some(mode) = snap.prev_private_dns_mode.as_deref() {
+            let clean = mode.trim();
+            let val = if clean.is_empty() || clean == "null" {
+                "opportunistic"
+            } else {
+                clean
+            };
+            let _ = run_shell_args(
+                app,
+                serial,
+                &["settings", "put", "global", "private_dns_mode", val],
+            );
+        }
+        if let Some(host) = snap.prev_private_dns_host.as_deref() {
+            let clean = host.trim();
+            if clean.is_empty() || clean == "null" {
+                let _ = run_shell_args(
+                    app,
+                    serial,
+                    &["settings", "delete", "global", "private_dns_specifier"],
+                );
+            } else {
+                let _ = run_shell_args(
+                    app,
+                    serial,
+                    &["settings", "put", "global", "private_dns_specifier", clean],
+                );
+            }
+        }
+        if let Some(restrict) = snap.prev_restrict_background {
+            let val = if restrict { "true" } else { "false" };
+            let _ = run_shell_args(
+                app,
+                serial,
+                &["cmd", "netpolicy", "set", "restrict-background", val],
+            );
+        }
+        if let Some(wifi) = snap.prev_wifi_sleep_policy.as_deref() {
+            let clean = wifi.trim();
+            let val = if clean == "0" || clean == "1" || clean == "2" {
+                clean
+            } else {
+                "0"
+            };
+            let _ = run_shell_args(
+                app,
+                serial,
+                &["settings", "put", "global", "wifi_sleep_policy", val],
+            );
+        }
+    }
+
+    if failed_pkgs.is_empty() {
+        Ok(format!(
+            "Restaurado: {} app(s) recuperadas{}.",
+            restored_count,
+            if should_restore_display {
+                " y ajustes de pantalla originales"
+            } else {
+                ""
+            }
+        ))
+    } else {
+        Ok(format!(
+            "Restauradas {} app(s). No se pudieron restaurar: {}.",
+            restored_count,
+            failed_pkgs.join(", ")
+        ))
+    }
+}
+
+pub fn list_disabled_apps(app: &AppHandle, serial: &str) -> Result<Vec<String>, String> {
+    let raw = run_shell_args(app, serial, &["pm", "list", "packages", "-d"])?;
+    let mut list: Vec<String> = raw
+        .lines()
+        .filter_map(|l| l.strip_prefix("package:"))
+        .map(|s| s.trim().to_string())
+        .filter(|p| is_valid_package_name(p))
+        .collect();
+    list.sort();
+    Ok(list)
+}
+
+pub fn enable_app(app: &AppHandle, serial: &str, package: &str) -> Result<String, String> {
+    if !is_valid_package_name(package) {
+        return Err(format!("Nombre de paquete inválido: {}", package));
+    }
+    let out = run_shell_args(app, serial, &["pm", "enable", package])?;
+    let _ = run_shell_args(
+        app,
+        serial,
+        &["cmd", "appops", "set", package, "RUN_IN_BACKGROUND", "allow"],
+    );
+    let _ = run_shell_args(
+        app,
+        serial,
+        &["am", "set-standby-bucket", package, "active"],
+    );
+    if out.to_lowercase().contains("enabled") {
+        Ok(format!("App {} reactivada.", package))
+    } else {
+        Err(format!("No se pudo reactivar {}: {}", package, out))
+    }
 }
 
 fn parse_anim_scale(raw: &str) -> String {
@@ -218,28 +465,24 @@ pub fn simulate_cleanup(
     serial: &str,
     packages: Vec<String>,
 ) -> Result<SimulationEstimate, String> {
-    let db = load_database();
+    let db = load_database(Some(app));
     let protected = get_dynamic_protected_packages(app, serial);
-    let metrics = read_live_metrics(app, serial, &protected);
+    let (_metrics, live_map) = read_live_metrics_with_map(app, serial, &protected);
 
     let rule_map: HashMap<String, _> = db
         .rules
         .into_iter()
         .map(|r| (r.package.clone(), r))
         .collect();
-    let live_map: HashMap<String, f64> = metrics
-        .top_processes
-        .into_iter()
-        .map(|p| (p.package_name, p.ram_mb))
-        .collect();
 
     let mut selected_count = 0usize;
     let mut blocked_count = 0usize;
     let mut est_ram_mb = 0u32;
     let mut est_storage_mb = 0u32;
+    let mut unknown_estimate_count = 0usize;
     let mut warnings = Vec::new();
 
-    for pkg in packages {
+    for pkg in dedup_packages(packages) {
         if let Err(err) = assert_safe_to_modify(&pkg, &protected) {
             blocked_count += 1;
             warnings.push(err);
@@ -251,8 +494,11 @@ pub fn simulate_cleanup(
             est_ram_mb += rule.est_ram_mb.max(live_ram);
             est_storage_mb += rule.est_storage_mb;
         } else {
-            est_ram_mb += live_ram.max(35);
-            est_storage_mb += 45;
+            // Do not invent fake RAM/storage estimates for apps not in the catalog.
+            est_ram_mb += live_ram;
+            if live_ram == 0 {
+                unknown_estimate_count += 1;
+            }
         }
     }
 
@@ -261,6 +507,7 @@ pub fn simulate_cleanup(
         blocked_count,
         est_ram_mb,
         est_storage_mb,
+        unknown_estimate_count,
         warnings,
     })
 }
@@ -271,11 +518,11 @@ pub fn apply_cleanup(
     packages: Vec<String>,
 ) -> Result<CleanupResult, String> {
     let protected = get_dynamic_protected_packages(app, serial);
-    let before = read_live_metrics(app, serial, &protected);
+    let (before, _) = read_live_metrics_with_map(app, serial, &protected);
 
     let mut safe_targets = Vec::new();
     let mut failed = Vec::new();
-    for pkg in packages {
+    for pkg in dedup_packages(packages) {
         if let Err(err) = assert_safe_to_modify(&pkg, &protected) {
             failed.push(err);
         } else {
@@ -288,9 +535,12 @@ pub fn apply_cleanup(
         serial,
         "Respaldo automático antes de limpieza",
         safe_targets.clone(),
+        false,
+        false,
     )?;
 
-    let third_party_raw = run_shell(app, serial, "pm list packages -3").unwrap_or_default();
+    let third_party_raw =
+        run_shell_args(app, serial, &["pm", "list", "packages", "-3"]).unwrap_or_default();
     let third_party_set: HashSet<String> = third_party_raw
         .lines()
         .filter_map(|l| l.strip_prefix("package:"))
@@ -299,14 +549,14 @@ pub fn apply_cleanup(
 
     let mut removed = Vec::new();
     for pkg in &safe_targets {
-        // User-installed apps are disabled (100% reversible via pm enable) so "Me arrepentí" never loses them;
+        // User-installed apps are disabled (100% reversible via pm enable).
         // System bloatware uses pm uninstall -k --user 0 (reversible via install-existing).
-        let cmd = if third_party_set.contains(pkg) {
-            format!("pm disable-user --user 0 {}", pkg)
+        let res = if third_party_set.contains(pkg) {
+            run_shell_args(app, serial, &["pm", "disable-user", "--user", "0", pkg])
         } else {
-            format!("pm uninstall -k --user 0 {}", pkg)
+            run_shell_args(app, serial, &["pm", "uninstall", "-k", "--user", "0", pkg])
         };
-        match run_shell(app, serial, &cmd) {
+        match res {
             Ok(out)
                 if out.to_lowercase().contains("success")
                     || out.to_lowercase().contains("disabled") =>
@@ -318,9 +568,9 @@ pub fn apply_cleanup(
         }
     }
 
-    let _ = run_shell(app, serial, "am kill-all");
-    let _ = run_shell(app, serial, "pm trim-caches 512M");
-    let after = read_live_metrics(app, serial, &protected);
+    let _ = run_shell_args(app, serial, &["am", "kill-all"]);
+    let _ = run_shell_args(app, serial, &["pm", "trim-caches", "512M"]);
+    let (after, _) = read_live_metrics_with_map(app, serial, &protected);
 
     Ok(CleanupResult {
         backup_id: backup.id,
@@ -339,7 +589,12 @@ pub fn apply_cleanup(
 pub fn uninstall_risky_app(app: &AppHandle, serial: &str, package: &str) -> Result<String, String> {
     let protected = get_dynamic_protected_packages(app, serial);
     assert_safe_to_modify(package, &protected)?;
-    run_shell(app, serial, &format!("pm uninstall {}", package))
+    let out = run_shell_args(app, serial, &["pm", "uninstall", package])?;
+    if out.to_lowercase().contains("success") {
+        Ok(out)
+    } else {
+        Err(format!("No se pudo desinstalar {}: {}", package, out))
+    }
 }
 
 pub fn boost_ram_and_processes(
@@ -348,20 +603,21 @@ pub fn boost_ram_and_processes(
     target_packages: Vec<String>,
 ) -> Result<RamBoostResult, String> {
     let protected = get_dynamic_protected_packages(app, serial);
-    let before = read_live_metrics(app, serial, &protected);
+    let (before, _) = read_live_metrics_with_map(app, serial, &protected);
 
-    let _ = run_shell(app, serial, "am kill-all");
-    let _ = run_shell(app, serial, "pm trim-caches 512M");
+    let _ = run_shell_args(app, serial, &["am", "kill-all"]);
+    let _ = run_shell_args(app, serial, &["pm", "trim-caches", "512M"]);
 
     let mut paused_apps = Vec::new();
-    for pkg in target_packages {
+    for pkg in dedup_packages(target_packages) {
         if assert_safe_to_modify(&pkg, &protected).is_ok() {
-            let _ = run_shell(app, serial, &format!("am force-stop {}", pkg));
-            paused_apps.push(pkg);
+            if run_shell_args(app, serial, &["am", "force-stop", &pkg]).is_ok() {
+                paused_apps.push(pkg);
+            }
         }
     }
 
-    let after = read_live_metrics(app, serial, &protected);
+    let (after, _) = read_live_metrics_with_map(app, serial, &protected);
     Ok(RamBoostResult {
         ram_before_mb: before.ram_available_mb,
         ram_after_mb: after.ram_available_mb,
@@ -383,7 +639,6 @@ fn parse_size_line(line: &str) -> Option<(u32, u32)> {
 }
 
 fn parse_size_pair(raw: &str) -> Option<(u32, u32)> {
-    // Always prioritize Physical size so repeated Turbo activations don't double-shrink Override size
     for line in raw.lines() {
         if line.contains("Physical size") {
             if let Some(pair) = parse_size_line(line) {
@@ -411,7 +666,6 @@ fn parse_override_size_pair(raw: &str) -> Option<(u32, u32)> {
 }
 
 fn parse_density(raw: &str) -> Option<u32> {
-    // Always prioritize Physical density so repeated Turbo activations scale from native DPI
     for line in raw.lines() {
         if line.contains("Physical density") {
             if let Some(val) = line.split(':').nth(1) {
@@ -454,82 +708,91 @@ pub fn activate_game_turbo(
     let protected: HashSet<String> = get_dynamic_protected_packages(app, serial);
 
     let mut safe_pause = Vec::new();
-    for pkg in pause_packages {
+    for pkg in dedup_packages(pause_packages) {
         if pkg != game_package && assert_safe_to_modify(&pkg, &protected).is_ok() {
             safe_pause.push(pkg);
         }
     }
 
-    let backup = create_backup(
-        app,
-        serial,
-        &format!("Respaldo Modo Juego ({})", game_package),
-        safe_pause.clone(),
-    )?;
+    let backup_label = if game_package.is_empty() {
+        "Respaldo Modo Juego".to_string()
+    } else {
+        format!("Respaldo Modo Juego ({})", game_package)
+    };
+    let backup = create_backup(app, serial, &backup_label, safe_pause.clone(), true, false)?;
 
-    // Proportional display scaling to keep touch targets aligned
+    let mut warnings = Vec::new();
+
+    // Proportional display scaling from Physical size/density to keep touch targets aligned
     let mut applied_resolution = "Nativa (sin cambios)".to_string();
     let clamped_pct = scale_percent.clamp(60, 100);
     if clamped_pct < 100 {
-        let size_out = run_shell(app, serial, "wm size").unwrap_or_default();
-        let density_out = run_shell(app, serial, "wm density").unwrap_or_default();
+        let size_out = run_shell_args(app, serial, &["wm", "size"]).unwrap_or_default();
+        let density_out = run_shell_args(app, serial, &["wm", "density"]).unwrap_or_default();
         if let (Some((w, h)), Some(dens)) = (parse_size_pair(&size_out), parse_density(&density_out))
         {
             let new_w = ((w * clamped_pct) / 100) & !1;
             let new_h = ((h * clamped_pct) / 100) & !1;
             let new_d = ((dens * clamped_pct) / 100).max(160);
-            if run_shell(app, serial, &format!("wm size {}x{}", new_w, new_h)).is_ok() {
-                let _ = run_shell(app, serial, &format!("wm density {}", new_d));
-                applied_resolution = format!("{}x{} ({}%)", new_w, new_h, clamped_pct);
+            let dim = format!("{}x{}", new_w, new_h);
+            match run_shell_args(app, serial, &["wm", "size", &dim]) {
+                Ok(_) => {
+                    let ds = new_d.to_string();
+                    if let Err(e) = run_shell_args(app, serial, &["wm", "density", &ds]) {
+                        warnings.push(format!("No se pudo ajustar DPI: {}", e));
+                    }
+                    applied_resolution = format!("{} ({}%)", dim, clamped_pct);
+                }
+                Err(e) => warnings.push(format!("No se pudo escalar resolución: {}", e)),
             }
+        } else {
+            warnings.push("No se pudo leer la resolución física del equipo.".into());
         }
     }
 
     // Speed up system animations
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global window_animation_scale 0.0",
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global transition_animation_scale 0.0",
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global animator_duration_scale 0.5",
-    );
+    for (key, val) in [
+        ("window_animation_scale", "0.0"),
+        ("transition_animation_scale", "0.0"),
+        ("animator_duration_scale", "0.5"),
+    ] {
+        if let Err(e) = run_shell_args(app, serial, &["settings", "put", "global", key, val]) {
+            warnings.push(format!("Animación ({}): {}", key, e));
+        }
+    }
 
     // Pause heavy background apps safely
     let mut paused_apps = Vec::new();
     for pkg in &safe_pause {
-        let _ = run_shell(
+        let op_ok = run_shell_args(
             app,
             serial,
-            &format!("cmd appops set {} RUN_IN_BACKGROUND ignore", pkg),
-        );
-        let _ = run_shell(
-            app,
-            serial,
-            &format!("am set-standby-bucket {} restricted", pkg),
-        );
-        let _ = run_shell(app, serial, &format!("am force-stop {}", pkg));
-        paused_apps.push(pkg.clone());
+            &["cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "ignore"],
+        )
+        .is_ok();
+        let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", pkg, "restricted"]);
+        let _ = run_shell_args(app, serial, &["am", "force-stop", pkg]);
+        if op_ok {
+            paused_apps.push(pkg.clone());
+        }
     }
 
-    let _ = run_shell(app, serial, "am kill-all");
-    let _ = run_shell(app, serial, "pm trim-caches 512M");
+    let _ = run_shell_args(app, serial, &["am", "kill-all"]);
+    let _ = run_shell_args(app, serial, &["pm", "trim-caches", "512M"]);
 
-    // Pre-compile game for smoother frametimes
-    let compiled_game = if is_valid_package_name(&game_package) {
-        run_shell(
+    // Pre-compile selected game for smoother frametimes
+    let compiled_game = if !game_package.is_empty() && is_valid_package_name(&game_package) {
+        match run_shell_args(
             app,
             serial,
-            &format!("cmd package compile -m speed {}", game_package),
-        )
-        .is_ok()
+            &["cmd", "package", "compile", "-m", "speed", &game_package],
+        ) {
+            Ok(out) => out.to_lowercase().contains("success") || out.is_empty(),
+            Err(e) => {
+                warnings.push(format!("No se pudo pre-compilar {}: {}", game_package, e));
+                false
+            }
+        }
     } else {
         false
     };
@@ -541,6 +804,7 @@ pub fn activate_game_turbo(
         compiled_game,
         paused_apps,
         backup_id: backup.id,
+        warnings,
     })
 }
 
@@ -548,37 +812,85 @@ pub fn deactivate_game_turbo(
     app: &AppHandle,
     serial: &str,
     paused_apps: Vec<String>,
+    backup_id: Option<String>,
 ) -> Result<String, String> {
-    let _ = run_shell(app, serial, "wm size reset");
-    let _ = run_shell(app, serial, "wm density reset");
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global window_animation_scale 1.0",
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global transition_animation_scale 1.0",
-    );
-    let _ = run_shell(
-        app,
-        serial,
-        "settings put global animator_duration_scale 1.0",
-    );
-
-    for pkg in paused_apps {
-        let _ = run_shell(
-            app,
-            serial,
-            &format!("cmd appops set {} RUN_IN_BACKGROUND allow", pkg),
-        );
-        let _ = run_shell(
-            app,
-            serial,
-            &format!("am set-standby-bucket {} active", pkg),
-        );
+    if let Some(id) = backup_id.as_deref() {
+        if let Ok(snap) = load_backup_verified(app, serial, id) {
+            restore_display_from_snapshot(app, serial, &snap);
+        } else {
+            let _ = run_shell_args(app, serial, &["wm", "size", "reset"]);
+            let _ = run_shell_args(app, serial, &["wm", "density", "reset"]);
+            for key in [
+                "window_animation_scale",
+                "transition_animation_scale",
+                "animator_duration_scale",
+            ] {
+                let _ = run_shell_args(app, serial, &["settings", "put", "global", key, "1.0"]);
+            }
+        }
+    } else {
+        let _ = run_shell_args(app, serial, &["wm", "size", "reset"]);
+        let _ = run_shell_args(app, serial, &["wm", "density", "reset"]);
+        for key in [
+            "window_animation_scale",
+            "transition_animation_scale",
+            "animator_duration_scale",
+        ] {
+            let _ = run_shell_args(app, serial, &["settings", "put", "global", key, "1.0"]);
+        }
     }
 
-    Ok("Pantalla, animaciones y apps en segundo plano restauradas a la normalidad.".into())
+    for pkg in dedup_packages(paused_apps) {
+        if is_valid_package_name(&pkg) {
+            let _ = run_shell_args(
+                app,
+                serial,
+                &["cmd", "appops", "set", &pkg, "RUN_IN_BACKGROUND", "allow"],
+            );
+            let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", &pkg, "active"]);
+        }
+    }
+
+    Ok("Pantalla, animaciones y apps en segundo plano restauradas.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_physical_and_override_display_metrics() {
+        let wm_size = "Physical size: 1080x2400\nOverride size: 810x1800\n";
+        assert_eq!(parse_size_pair(wm_size), Some((1080, 2400)));
+        assert_eq!(parse_override_size_pair(wm_size), Some((810, 1800)));
+
+        let wm_density = "Physical density: 440\nOverride density: 330\n";
+        assert_eq!(parse_density(wm_density), Some(440));
+        assert_eq!(parse_override_density(wm_density), Some(330));
+    }
+
+    #[test]
+    fn parses_legacy_backup_without_network_fields() {
+        let legacy = r#"{
+            "id": "bkp_20261224_100000",
+            "serial": "ABC123",
+            "label": "Legacy",
+            "createdAt": "2026-12-24T10:00:00Z",
+            "modifiedPackages": ["com.miui.msa.global"],
+            "prevWmSize": "Physical size: 1080x2400",
+            "prevWmDensity": "Physical density: 440",
+            "prevAnimWindow": "1.0",
+            "prevAnimTransition": "1.0",
+            "prevAnimAnimator": "1.0"
+        }"#;
+        let snap: BackupSnapshot = serde_json::from_str(legacy).unwrap();
+        assert_eq!(snap.restore_network, None);
+        assert_eq!(snap.restore_display, None);
+    }
+
+    #[test]
+    fn deduplicates_packages_preserving_order() {
+        let res = dedup_packages(vec!["a.b".into(), "c.d".into(), "a.b".into()]);
+        assert_eq!(res, vec!["a.b", "c.d"]);
+    }
 }

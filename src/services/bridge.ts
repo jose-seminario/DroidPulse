@@ -98,6 +98,13 @@ const DEMO_REPORT_BASE: RadiographyReport = {
     { package: "com.activision.callofduty.shooter", name: "Call of Duty: Mobile", icon: "COD" },
     { package: "com.tencent.ig", name: "PUBG Mobile", icon: "PUBG" },
   ],
+  userPackages: [
+    "com.dts.freefireth",
+    "com.activision.callofduty.shooter",
+    "com.tencent.ig",
+    "com.facebook.katana",
+    "com.zhiliaoapp.musically",
+  ],
   apps: [
     {
       package: "com.miui.msa.global",
@@ -242,9 +249,9 @@ export function setDemoConnected(val: boolean) {
 }
 
 export const bridge = {
-  async checkConnection(): Promise<ConnectionState> {
+  async checkConnection(force = false): Promise<ConnectionState> {
     if (isTauriRuntime()) {
-      return tauriInvoke<ConnectionState>("cmd_check_connection");
+      return tauriInvoke<ConnectionState>("cmd_check_connection", { force });
     }
     if (!demoConnected) {
       return {
@@ -357,6 +364,7 @@ export const bridge = {
       blockedCount: blocked.length,
       estRamMb: safe.reduce((acc, a) => acc + a.estRamMb, 0),
       estStorageMb: safe.reduce((acc, a) => acc + a.estStorageMb, 0),
+      unknownEstimateCount: 0,
       warnings: blocked.map((b) => `BLOQUEADO [${b.package}]: ${b.reason}`),
     };
   },
@@ -475,12 +483,21 @@ export const bridge = {
       compiledGame: true,
       pausedApps: pausePackages,
       backupId: demoBackups[0]?.id ?? "bkp_demo_inicial",
+      warnings: [],
     };
   },
 
-  async deactivateGameTurbo(serial: string, pausedApps: string[]): Promise<string> {
+  async deactivateGameTurbo(
+    serial: string,
+    pausedApps: string[],
+    backupId?: string
+  ): Promise<string> {
     if (isTauriRuntime()) {
-      return tauriInvoke<string>("cmd_deactivate_game_turbo", { serial, pausedApps });
+      return tauriInvoke<string>("cmd_deactivate_game_turbo", {
+        serial,
+        pausedApps,
+        backupId,
+      });
     }
     return "Pantalla, animaciones y apps en segundo plano restauradas.";
   },
@@ -545,8 +562,32 @@ export const bridge = {
     return {
       status: { ...demoNetworkStatus },
       whitelistedGame: restrictBackground ? gamePackage : null,
+      warnings: [],
       message: "Perfil de red gamer aplicado.",
     };
+  },
+
+  async listDisabledApps(serial: string): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string[]>("cmd_list_disabled_apps", { serial });
+    }
+    return [...demoRemoved];
+  },
+
+  async enableApp(serial: string, pkg: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string>("cmd_enable_app", { serial, package: pkg });
+    }
+    demoRemoved.delete(pkg);
+    return `App ${pkg} reactivada.`;
+  },
+
+  async saveRemoteRules(rawJson: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string>("cmd_save_remote_rules", { rawJson });
+    }
+    const parsed = JSON.parse(rawJson) as { version?: string };
+    return parsed.version ?? "local";
   },
 
   async resetNetwork(serial: string): Promise<NetworkStatus> {

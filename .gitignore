@@ -6,4 +6,7 @@ src-tauri/resources/adb/*.dll
 src-tauri/icons/*.png
 src-tauri/icons/*.ico
 src-tauri/icons/*.icns
+src-tauri/icons/ios/
+src-tauri/icons/android/
+src-tauri/gen/
 .DS_Store

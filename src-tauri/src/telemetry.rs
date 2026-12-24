@@ -1,10 +1,23 @@
-use crate::adb::run_shell;
+use crate::adb::{run_shell, run_shell_args};
 use crate::safety::{is_hard_protected, is_valid_package_name, SafetyLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use tauri::AppHandle;
+use std::fs;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
 
 const BUNDLED_DB_JSON: &str = include_str!("../resources/bloatware_db.json");
+
+const KNOWN_STORES: &[&str] = &[
+    "com.android.vending",
+    "com.sec.android.app.samsungapps",
+    "com.xiaomi.mipicks",
+    "com.huawei.appmarket",
+    "com.heytap.market",
+    "com.oppo.market",
+    "com.bbk.appstore",
+    "com.amazon.venezia",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatRule {
@@ -85,6 +98,7 @@ pub struct RadiographyReport {
     pub metrics: LiveMetrics,
     pub apps: Vec<ClassifiedApp>,
     pub games: Vec<InstalledGame>,
+    pub user_packages: Vec<String>,
     pub green_count: usize,
     pub yellow_count: usize,
     pub red_count: usize,
@@ -103,7 +117,28 @@ pub struct SecurityFinding {
     pub summary: String,
 }
 
-pub fn load_database() -> BloatDatabase {
+fn database_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("No se pudo ubicar carpeta de datos: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Error creando carpeta de datos: {}", e))?;
+    Ok(dir.join("bloatware_db.json"))
+}
+
+pub fn load_database(app: Option<&AppHandle>) -> BloatDatabase {
+    if let Some(handle) = app {
+        if let Ok(path) = database_cache_path(handle) {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(db) = serde_json::from_str::<BloatDatabase>(&raw) {
+                    if !db.version.trim().is_empty() && !db.rules.is_empty() {
+                        return db;
+                    }
+                }
+            }
+        }
+    }
+
     serde_json::from_str(BUNDLED_DB_JSON).unwrap_or(BloatDatabase {
         version: "1.0.0".into(),
         rules: vec![],
@@ -111,27 +146,62 @@ pub fn load_database() -> BloatDatabase {
     })
 }
 
+pub fn save_remote_database(app: &AppHandle, raw_json: &str) -> Result<String, String> {
+    let db: BloatDatabase = serde_json::from_str(raw_json)
+        .map_err(|e| format!("El catálogo remoto tiene formato inválido: {}", e))?;
+
+    if db.version.trim().is_empty() || db.rules.is_empty() {
+        return Err("El catálogo remoto está vacío o sin versión.".into());
+    }
+    if db.rules.iter().any(|r| !is_valid_package_name(&r.package)) {
+        return Err("El catálogo remoto contiene un nombre de paquete inválido.".into());
+    }
+    if db.games.iter().any(|g| !is_valid_package_name(&g.package)) {
+        return Err("El catálogo remoto contiene un paquete de juego inválido.".into());
+    }
+
+    let path = database_cache_path(app)?;
+    let tmp = path.with_extension("json.tmp");
+    let pretty = serde_json::to_string_pretty(&db).map_err(|e| e.to_string())?;
+    fs::write(&tmp, pretty).map_err(|e| format!("Error guardando catálogo: {}", e))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("Error activando catálogo: {}", e))?;
+    Ok(db.version)
+}
+
 pub fn get_dynamic_protected_packages(app: &AppHandle, serial: &str) -> HashSet<String> {
     let mut set = HashSet::new();
 
     // Protect current keyboard (IME)
-    if let Ok(ime) = run_shell(app, serial, "settings get secure default_input_method") {
+    if let Ok(ime) = run_shell_args(
+        app,
+        serial,
+        &["settings", "get", "secure", "default_input_method"],
+    ) {
         if let Some(pkg) = ime.trim().split('/').next() {
-            if pkg.contains('.') {
+            if is_valid_package_name(pkg) {
                 set.insert(pkg.to_string());
             }
         }
     }
 
     // Protect active launcher
-    if let Ok(home) = run_shell(
+    if let Ok(home) = run_shell_args(
         app,
         serial,
-        "cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN",
+        &[
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-c",
+            "android.intent.category.HOME",
+            "-a",
+            "android.intent.action.MAIN",
+        ],
     ) {
         for line in home.lines() {
             if let Some(pkg) = line.trim().split('/').next() {
-                if pkg.contains('.') && !pkg.starts_with("priority") {
+                if is_valid_package_name(pkg) && !pkg.starts_with("priority") {
                     set.insert(pkg.to_string());
                 }
             }
@@ -141,84 +211,103 @@ pub fn get_dynamic_protected_packages(app: &AppHandle, serial: &str) -> HashSet<
     set
 }
 
-pub fn read_live_metrics(
-    app: &AppHandle,
-    serial: &str,
-    protected: &HashSet<String>,
-) -> LiveMetrics {
+pub fn parse_meminfo(meminfo: &str) -> (f64, f64, f64) {
     let mut ram_total_mb = 0.0;
     let mut ram_available_mb = 0.0;
     let mut zram_total_mb = 0.0;
-
-    if let Ok(meminfo) = run_shell(app, serial, "cat /proc/meminfo") {
-        for line in meminfo.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let kb: f64 = parts[1].parse().unwrap_or(0.0);
-                if line.starts_with("MemTotal:") {
-                    ram_total_mb = (kb / 1024.0).round();
-                } else if line.starts_with("MemAvailable:") {
-                    ram_available_mb = (kb / 1024.0).round();
-                } else if line.starts_with("SwapTotal:") {
-                    zram_total_mb = (kb / 1024.0).round();
-                }
+    for line in meminfo.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            let kb: f64 = parts[1].parse().unwrap_or(0.0);
+            if line.starts_with("MemTotal:") {
+                ram_total_mb = (kb / 1024.0).round();
+            } else if line.starts_with("MemAvailable:") {
+                ram_available_mb = (kb / 1024.0).round();
+            } else if line.starts_with("SwapTotal:") {
+                zram_total_mb = (kb / 1024.0).round();
             }
         }
     }
-    let ram_used_mb = (ram_total_mb - ram_available_mb).max(0.0);
+    (ram_total_mb, ram_available_mb, zram_total_mb)
+}
 
-    let mut storage_total_gb = 0.0;
-    let mut storage_free_gb = 0.0;
-    if let Ok(df_out) = run_shell(app, serial, "df -k /data") {
-        let tokens: Vec<&str> = df_out.lines().skip(1).flat_map(|l| l.split_whitespace()).collect();
-        // Expect at least: [Filesystem, 1K-blocks, Used, Available, Use%, Mounted]
-        if tokens.len() >= 4 {
-            if let (Ok(total_kb), Ok(avail_kb)) =
-                (tokens[1].parse::<f64>(), tokens[3].parse::<f64>())
-            {
-                storage_total_gb = ((total_kb / 1_048_576.0) * 10.0).round() / 10.0;
-                storage_free_gb = ((avail_kb / 1_048_576.0) * 10.0).round() / 10.0;
-            }
+pub fn parse_df_data(df_out: &str) -> (f64, f64) {
+    let tokens: Vec<&str> = df_out
+        .lines()
+        .skip(1)
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    if tokens.len() >= 4 {
+        if let (Ok(total_kb), Ok(avail_kb)) = (tokens[1].parse::<f64>(), tokens[3].parse::<f64>()) {
+            let total_gb = ((total_kb / 1_048_576.0) * 10.0).round() / 10.0;
+            let free_gb = ((avail_kb / 1_048_576.0) * 10.0).round() / 10.0;
+            return (total_gb, free_gb);
         }
     }
+    (0.0, 0.0)
+}
 
+pub fn parse_battery(batt_out: &str) -> (u32, f64) {
     let mut battery_level = 0;
     let mut temperature_c = 0.0;
-    if let Ok(batt_out) = run_shell(app, serial, "dumpsys battery") {
-        for line in batt_out.lines() {
-            let trimmed = line.trim();
-            if let Some(val) = trimmed.strip_prefix("level:") {
-                battery_level = val.trim().parse().unwrap_or(0);
-            } else if let Some(val) = trimmed.strip_prefix("temperature:") {
-                let raw: f64 = val.trim().parse().unwrap_or(0.0);
-                temperature_c = (raw / 10.0 * 10.0).round() / 10.0;
-            }
+    for line in batt_out.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("level:") {
+            battery_level = val.trim().parse().unwrap_or(0);
+        } else if let Some(val) = trimmed.strip_prefix("temperature:") {
+            let raw: f64 = val.trim().parse().unwrap_or(0.0);
+            temperature_c = (raw / 10.0 * 10.0).round() / 10.0;
         }
     }
+    (battery_level, temperature_c)
+}
 
+pub fn parse_ps_rss(ps_out: &str) -> HashMap<String, f64> {
     let mut process_map: HashMap<String, f64> = HashMap::new();
-    if let Ok(ps_out) = run_shell(app, serial, "ps -A -o RSS,NAME") {
-        for line in ps_out.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(rss_kb) = parts[0].parse::<f64>() {
-                    let name = parts[1].split(':').next().unwrap_or(parts[1]);
-                    if name.contains('.') && rss_kb > 10240.0 {
-                        let mb = (rss_kb / 1024.0 * 10.0).round() / 10.0;
-                        let entry = process_map.entry(name.to_string()).or_insert(0.0);
-                        *entry += mb;
-                    }
+    for line in ps_out.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            if let Ok(rss_kb) = parts[0].parse::<f64>() {
+                let name = parts[1].split(':').next().unwrap_or(parts[1]);
+                if name.contains('.') && rss_kb > 1024.0 {
+                    let mb = rss_kb / 1024.0;
+                    *process_map.entry(name.to_string()).or_insert(0.0) += mb;
                 }
             }
         }
     }
+    for val in process_map.values_mut() {
+        *val = (*val * 10.0).round() / 10.0;
+    }
+    process_map
+}
+
+pub fn read_live_metrics_with_map(
+    app: &AppHandle,
+    serial: &str,
+    protected: &HashSet<String>,
+) -> (LiveMetrics, HashMap<String, f64>) {
+    let meminfo = run_shell_args(app, serial, &["cat", "/proc/meminfo"]).unwrap_or_default();
+    let (ram_total_mb, ram_available_mb, zram_total_mb) = parse_meminfo(&meminfo);
+    let ram_used_mb = (ram_total_mb - ram_available_mb).max(0.0);
+
+    let df_out = run_shell_args(app, serial, &["df", "-k", "/data"]).unwrap_or_default();
+    let (storage_total_gb, storage_free_gb) = parse_df_data(&df_out);
+
+    let batt_out = run_shell_args(app, serial, &["dumpsys", "battery"]).unwrap_or_default();
+    let (battery_level, temperature_c) = parse_battery(&batt_out);
+
+    let ps_out =
+        run_shell_args(app, serial, &["ps", "-A", "-o", "RSS,NAME"]).unwrap_or_default();
+    let process_map = parse_ps_rss(&ps_out);
 
     let mut top_processes: Vec<ProcessMetric> = process_map
-        .into_iter()
+        .iter()
+        .filter(|(_, ram)| **ram >= 10.0)
         .map(|(pkg, ram)| ProcessMetric {
-            is_protected: is_hard_protected(&pkg, protected).is_some(),
-            package_name: pkg,
-            ram_mb: (ram * 10.0).round() / 10.0,
+            is_protected: is_hard_protected(pkg, protected).is_some(),
+            package_name: pkg.clone(),
+            ram_mb: *ram,
         })
         .collect();
 
@@ -227,19 +316,22 @@ pub fn read_live_metrics(
             .partial_cmp(&a.ram_mb)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    top_processes.truncate(12);
+    top_processes.truncate(15);
 
-    LiveMetrics {
-        ram_total_mb,
-        ram_available_mb,
-        ram_used_mb,
-        zram_total_mb,
-        storage_total_gb,
-        storage_free_gb,
-        battery_level,
-        temperature_c,
-        top_processes,
-    }
+    (
+        LiveMetrics {
+            ram_total_mb,
+            ram_available_mb,
+            ram_used_mb,
+            zram_total_mb,
+            storage_total_gb,
+            storage_free_gb,
+            battery_level,
+            temperature_c,
+            top_processes,
+        },
+        process_map,
+    )
 }
 
 pub fn generate_radiography(
@@ -250,24 +342,19 @@ pub fn generate_radiography(
     android_version: String,
     lock_warnings: Vec<String>,
 ) -> Result<RadiographyReport, String> {
-    let db = load_database();
+    let db = load_database(Some(app));
     let protected = get_dynamic_protected_packages(app, serial);
-    let metrics = read_live_metrics(app, serial, &protected);
+    let (metrics, live_ram_lookup) = read_live_metrics_with_map(app, serial, &protected);
 
-    let live_ram_lookup: HashMap<String, f64> = metrics
-        .top_processes
-        .iter()
-        .map(|p| (p.package_name.clone(), p.ram_mb))
-        .collect();
-
-    let sys_raw = run_shell(app, serial, "pm list packages -s").unwrap_or_default();
+    let sys_raw =
+        run_shell_args(app, serial, &["pm", "list", "packages", "-s"]).unwrap_or_default();
     let sys_set: HashSet<String> = sys_raw
         .lines()
         .filter_map(|l| l.strip_prefix("package:"))
         .map(|s| s.trim().to_string())
         .collect();
 
-    let all_raw = run_shell(app, serial, "pm list packages -e")?;
+    let all_raw = run_shell_args(app, serial, &["pm", "list", "packages", "-e"])?;
     let installed_pkgs: HashSet<String> = all_raw
         .lines()
         .filter_map(|l| l.strip_prefix("package:"))
@@ -287,6 +374,13 @@ pub fn generate_radiography(
             });
         }
     }
+
+    let mut user_packages: Vec<String> = installed_pkgs
+        .iter()
+        .filter(|pkg| !sys_set.contains(*pkg) && is_hard_protected(pkg, &protected).is_none())
+        .cloned()
+        .collect();
+    user_packages.sort();
 
     let mut apps = Vec::new();
     let mut green_count = 0usize;
@@ -324,35 +418,44 @@ pub fn generate_radiography(
                 label: rule.label.clone(),
                 description: rule.description.clone(),
                 level: rule.level.clone(),
-                reason: "Regla verificada por marca/modelo".into(),
+                reason: "Regla verificada del catálogo".into(),
                 est_ram_mb: rule.est_ram_mb,
                 est_storage_mb: rule.est_storage_mb,
                 live_ram_mb,
                 is_system,
             });
         } else if !is_system && !games.iter().any(|g| &g.package == pkg) {
-            // User-installed apps go into Yellow ("Tú decides / Congelar en modo juego")
+            // Only report real measured RAM (never invent storage or RAM numbers).
             yellow_count += 1;
             apps.push(ClassifiedApp {
                 package: pkg.clone(),
                 label: pretty_name(pkg),
-                description: "App de usuario. Recomendado congelar en segundo plano al jugar.".into(),
+                description:
+                    "App instalada por el usuario. Puedes pausarla en Modo Juego o deshabilitarla."
+                        .into(),
                 level: SafetyLevel::Yellow,
                 reason: "Instalada por usuario".into(),
                 est_ram_mb: live_ram_mb.round() as u32,
-                est_storage_mb: 45,
+                est_storage_mb: 0,
                 live_ram_mb,
                 is_system: false,
             });
         }
     }
 
-    // Sort: Green first, then Yellow, then Red
-    apps.sort_by_key(|a| match a.level {
-        SafetyLevel::Green => 0,
-        SafetyLevel::Yellow => 1,
-        SafetyLevel::Orange => 2,
-        SafetyLevel::Red => 3,
+    // Sort: Green first, then Yellow (highest live RAM first), then Red
+    apps.sort_by(|a, b| {
+        let rank = |lvl: &SafetyLevel| match lvl {
+            SafetyLevel::Green => 0,
+            SafetyLevel::Yellow => 1,
+            SafetyLevel::Orange => 2,
+            SafetyLevel::Red => 3,
+        };
+        rank(&a.level).cmp(&rank(&b.level)).then_with(|| {
+            b.live_ram_mb
+                .partial_cmp(&a.live_ram_mb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
 
     Ok(RadiographyReport {
@@ -363,6 +466,7 @@ pub fn generate_radiography(
         metrics,
         apps,
         games,
+        user_packages,
         green_count,
         yellow_count,
         red_count,
@@ -371,45 +475,64 @@ pub fn generate_radiography(
     })
 }
 
+pub fn parse_package_installer_line(line: &str) -> Option<(String, String, bool)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("package:")?;
+    let mut parts = rest.split_whitespace();
+    let pkg = parts.next()?;
+    if !is_valid_package_name(pkg) {
+        return None;
+    }
+    let raw_installer = parts
+        .find(|p| p.starts_with("installer="))
+        .and_then(|p| p.strip_prefix("installer="))
+        .unwrap_or("null");
+
+    let is_known_store = KNOWN_STORES.contains(&raw_installer);
+    let is_sideloaded = !is_known_store;
+    let display_installer = if raw_installer == "null" || raw_installer.is_empty() {
+        "Sin tienda (APK manual / adb)".to_string()
+    } else {
+        raw_installer.to_string()
+    };
+
+    Some((pkg.to_string(), display_installer, is_sideloaded))
+}
+
+pub fn has_granted_permission(perm_dump: &str, perm: &str) -> bool {
+    let needle = format!("{}: granted=true", perm);
+    perm_dump.lines().any(|line| line.contains(&needle))
+}
+
 pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<SecurityFinding>, String> {
-    let raw = run_shell(app, serial, "pm list packages -3 -i")?;
-    let enabled_acc = run_shell(app, serial, "settings get secure enabled_accessibility_services")
-        .unwrap_or_default();
+    let raw = run_shell_args(app, serial, &["pm", "list", "packages", "-3", "-i"])?;
+    let enabled_acc = run_shell_args(
+        app,
+        serial,
+        &[
+            "settings",
+            "get",
+            "secure",
+            "enabled_accessibility_services",
+        ],
+    )
+    .unwrap_or_default();
+
     let mut findings = Vec::new();
 
-    for line in raw.lines().take(35) {
-        // Format: package:com.example.app  installer=com.android.vending
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("package:") else {
+    for line in raw.lines() {
+        let Some((pkg, installer, is_sideloaded)) = parse_package_installer_line(line) else {
             continue;
         };
-        let mut parts = rest.split_whitespace();
-        let Some(pkg) = parts.next() else {
-            continue;
-        };
-        if !is_valid_package_name(pkg) {
-            continue;
-        }
-        let installer = parts
-            .find(|p| p.starts_with("installer="))
-            .and_then(|p| p.strip_prefix("installer="))
-            .unwrap_or("desconocido")
-            .to_string();
 
-        let is_sideloaded = installer != "com.android.vending" && installer != "null";
-        let dump_cmd = format!(
-            "dumpsys package {} | grep -E 'granted=true'",
+        // Single batched shell call per package instead of 3-4 sequential round trips.
+        let batch_cmd = format!(
+            "dumpsys package {0} | grep -E 'granted=true'; echo '===DP_OVERLAY==='; cmd appops get {0} SYSTEM_ALERT_WINDOW; echo '===DP_INSTALL==='; cmd appops get {0} REQUEST_INSTALL_PACKAGES",
             pkg
         );
-        let perm_dump = run_shell(app, serial, &dump_cmd).unwrap_or_default();
-        let overlay_op = run_shell(app, serial, &format!("cmd appops get {} SYSTEM_ALERT_WINDOW", pkg))
-            .unwrap_or_default();
-        let install_op = run_shell(
-            app,
-            serial,
-            &format!("cmd appops get {} REQUEST_INSTALL_PACKAGES", pkg),
-        )
-        .unwrap_or_default();
+        let combined = run_shell(app, serial, &batch_cmd).unwrap_or_default();
+        let (perm_dump, rest) = combined.split_once("===DP_OVERLAY===").unwrap_or((&combined, ""));
+        let (overlay_op, install_op) = rest.split_once("===DP_INSTALL===").unwrap_or((rest, ""));
 
         let watched = [
             ("android.permission.SYSTEM_ALERT_WINDOW", "Dibujar sobre otras apps"),
@@ -424,15 +547,17 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
         for (perm, friendly) in watched {
             let granted = match perm {
                 "android.permission.SYSTEM_ALERT_WINDOW" => {
-                    overlay_op.contains("allow")
-                        || (perm_dump.contains(perm) && perm_dump.contains("granted=true"))
+                    overlay_op.contains("allow") || has_granted_permission(perm_dump, perm)
                 }
                 "android.permission.REQUEST_INSTALL_PACKAGES" => {
-                    install_op.contains("allow")
-                        || (perm_dump.contains(perm) && perm_dump.contains("granted=true"))
+                    install_op.contains("allow") || has_granted_permission(perm_dump, perm)
                 }
-                "android.permission.BIND_ACCESSIBILITY_SERVICE" => enabled_acc.contains(pkg),
-                _ => perm_dump.contains(perm),
+                "android.permission.BIND_ACCESSIBILITY_SERVICE" => {
+                    enabled_acc.split(':').any(|entry| {
+                        entry.trim().starts_with(&format!("{}/", pkg))
+                    })
+                }
+                _ => has_granted_permission(perm_dump, perm),
             };
             if granted {
                 dangerous_permissions.push(friendly.to_string());
@@ -447,7 +572,7 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
             };
             let summary = if is_sideloaded {
                 format!(
-                    "Instalada fuera de Play Store (origen: {}) con permisos sensibles.",
+                    "Origen fuera de tienda oficial ({}) con permisos sensibles activos.",
                     installer
                 )
             } else {
@@ -455,7 +580,7 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
             };
 
             findings.push(SecurityFinding {
-                package: pkg.to_string(),
+                package: pkg,
                 installer,
                 is_sideloaded,
                 risk_level,
@@ -464,6 +589,11 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
             });
         }
     }
+
+    findings.sort_by(|a, b| {
+        let rank = |lvl: &str| if lvl == "high" { 0 } else { 1 };
+        rank(&a.risk_level).cmp(&rank(&b.risk_level))
+    });
 
     Ok(findings)
 }
@@ -474,5 +604,58 @@ fn pretty_name(pkg: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => pkg.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_meminfo_and_df_and_battery() {
+        let mem = "MemTotal:       3912000 kB\nMemAvailable:   1234000 kB\nSwapTotal:      2097152 kB\n";
+        assert_eq!(parse_meminfo(mem), (3820.0, 1205.0, 2048.0));
+
+        let df = "Filesystem     1K-blocks    Used Available Use% Mounted on\n/dev/block/dm-5 50331648 40000000 10331648 80% /data\n";
+        assert_eq!(parse_df_data(df), (48.0, 9.9));
+
+        let batt = "Current Battery Service state:\n  level: 74\n  temperature: 382\n";
+        assert_eq!(parse_battery(batt), (74, 38.2));
+    }
+
+    #[test]
+    fn parses_wrapped_df_and_ps() {
+        let df_wrapped = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/bootdevice/by-name/userdata\n 60000000 50000000 10000000 84% /data\n";
+        assert_eq!(parse_df_data(df_wrapped), (57.2, 9.5));
+
+        let ps = "RSS NAME\n204800 com.facebook.katana\n102400 com.facebook.katana:mqtt\n512 kworker\n";
+        let map = parse_ps_rss(ps);
+        assert_eq!(map.get("com.facebook.katana"), Some(&300.0));
+        assert!(!map.contains_key("kworker"));
+    }
+
+    #[test]
+    fn flags_null_installer_as_sideloaded() {
+        let (_, inst, sideloaded) =
+            parse_package_installer_line("package:com.evil.app  installer=null").unwrap();
+        assert!(sideloaded);
+        assert!(inst.contains("Sin tienda"));
+
+        let (_, _, sideloaded_play) =
+            parse_package_installer_line("package:com.ok.app  installer=com.android.vending")
+                .unwrap();
+        assert!(!sideloaded_play);
+
+        let (_, _, sideloaded_wa) =
+            parse_package_installer_line("package:com.apk.wa  installer=com.whatsapp").unwrap();
+        assert!(sideloaded_wa);
+    }
+
+    #[test]
+    fn matches_exact_granted_permissions() {
+        let dump = "      android.permission.READ_SMS: granted=true, flags=[ USER_SET ]\n      android.permission.READ_SMS_OTHER: granted=true\n      android.permission.RECEIVE_SMS: granted=false\n";
+        assert!(has_granted_permission(dump, "android.permission.READ_SMS"));
+        assert!(!has_granted_permission(dump, "android.permission.RECEIVE_SMS"));
+        assert!(!has_granted_permission(dump, "android.permission.READ_CALL_LOG"));
     }
 }

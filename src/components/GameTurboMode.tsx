@@ -8,6 +8,7 @@ import type {
 
 interface GameTurboModeProps {
   games: InstalledGame[];
+  userPackages: string[];
   apps: ClassifiedApp[];
   selectedGame: string;
   onSelectGame: (pkg: string) => void;
@@ -30,6 +31,7 @@ const SCALE_PRESETS = [
 
 export const GameTurboMode: React.FC<GameTurboModeProps> = ({
   games,
+  userPackages,
   apps,
   selectedGame,
   onSelectGame,
@@ -63,8 +65,13 @@ export const GameTurboMode: React.FC<GameTurboModeProps> = ({
               <p className="mt-0.5 font-mono text-xs text-slate-300">
                 Resolución: {turboState.appliedResolution} •{" "}
                 {turboState.pausedApps.length} apps pausadas •{" "}
-                {turboState.compiledGame ? "Paquete pre-compilado" : "Animaciones 0x"}
+                {turboState.compiledGame ? "Paquete pre-compilado" : "Animaciones ajustadas"}
               </p>
+              {turboState.warnings.length > 0 && (
+                <p className="mt-1 text-[11px] text-amber-300">
+                  Avisos: {turboState.warnings.join(" | ")}
+                </p>
+              )}
             </div>
           </div>
 
@@ -104,6 +111,26 @@ export const GameTurboMode: React.FC<GameTurboModeProps> = ({
               </button>
             ))}
           </div>
+
+          {userPackages.length > 0 && (
+            <div>
+              <label className="mb-1 block font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                O elige cualquier app instalada (si tu juego no aparece arriba)
+              </label>
+              <select
+                value={selectedGame}
+                onChange={(e) => onSelectGame(e.target.value)}
+                className="w-full rounded border border-[#252C38] bg-[#0B0E13] px-2.5 py-2 font-mono text-xs text-white focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="">Solo ajustar pantalla y pausar apps (sin pre-compilar)</option>
+                {userPackages.map((pkg) => (
+                  <option key={pkg} value={pkg}>
+                    {pkg}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div>
             <label className="mb-2 flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -186,7 +213,7 @@ export const GameTurboMode: React.FC<GameTurboModeProps> = ({
                 chosenPackages
               )
             }
-            disabled={busy}
+            disabled={busy || (scalePercent === 100 && chosenPackages.length === 0 && !selectedGame)}
             className="btn-tactile flex w-full items-center justify-center gap-2 rounded bg-emerald-500 px-4 py-3 text-xs font-bold uppercase tracking-wide text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
           >
             <Gauge className="h-4 w-4" />

@@ -7,6 +7,7 @@ import {
   Gamepad2,
   HardDrive,
   Lock,
+  RefreshCw,
   Thermometer,
   Trash2,
   Zap,
@@ -19,6 +20,7 @@ interface RadiographyDashboardProps {
   appMode: AppMode;
   boostingRam: boolean;
   onBoostRam: () => void;
+  onRefresh: () => void;
   onGoToCleaner: () => void;
   onGoToNetwork: () => void;
   onSelectGame: (gamePackage: string) => void;
@@ -29,6 +31,7 @@ export const RadiographyDashboard: React.FC<RadiographyDashboardProps> = ({
   appMode,
   boostingRam,
   onBoostRam,
+  onRefresh,
   onGoToCleaner,
   onGoToNetwork,
   onSelectGame,
@@ -254,14 +257,25 @@ export const RadiographyDashboard: React.FC<RadiographyDashboardProps> = ({
               <Activity className="h-4 w-4 text-sky-400" strokeWidth={1.75} />
               Procesos activos en RAM
             </h3>
-            <button
-              onClick={onBoostRam}
-              disabled={boostingRam}
-              className="btn-tactile inline-flex items-center gap-1.5 rounded bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-            >
-              <Zap className="h-3.5 w-3.5" />
-              {boostingRam ? "Liberando..." : "Liberar RAM"}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={onRefresh}
+                disabled={boostingRam}
+                className="btn-tactile inline-flex items-center gap-1 rounded border border-[#2C3444] bg-[#0B0E13] px-2.5 py-1.5 text-xs font-semibold text-slate-300 hover:border-sky-500/50 hover:text-white disabled:opacity-50"
+                title="Actualizar lecturas reales del teléfono"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Actualizar
+              </button>
+              <button
+                onClick={onBoostRam}
+                disabled={boostingRam}
+                className="btn-tactile inline-flex items-center gap-1.5 rounded bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                <Zap className="h-3.5 w-3.5" />
+                {boostingRam ? "Liberando..." : "Liberar RAM"}
+              </button>
+            </div>
           </div>
 
           <div className="divide-y divide-[#1E242E] rounded border border-[#222834] bg-[#0B0E13]">
