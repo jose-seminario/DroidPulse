@@ -174,7 +174,7 @@ jobs:
             "   pueden ejecutar ADB ni modificar el teléfono directamente)." \
             "" \
             "Repositorio oficial:" \
-            "https://github.com/jose-seminario/droidpulse-optimizer" \
+            "https://github.com/jose-seminario/DroidPulse" \
             > bundle/LEEME.txt
 
           mkdir -p out

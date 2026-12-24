@@ -23,7 +23,7 @@ La carpeta `android/` contiene **DroidPulse para Android** (Kotlin + Material 3 
 Como Android no permite a una app normal ejecutar comandos ADB por sí sola sin Root, el APK se conecta a **Shizuku** (gratis, código abierto, activado con *Depuración inalámbrica* en Android 11+). El workflow `.github/workflows/build-android.yml` compila automáticamente `DroidPulse-Android-v1.1.0.apk` en **Actions → Artifacts**.
 
 ## Descargas
-Descarga el último instalador para Windows desde [GitHub Releases](https://github.com/jose-seminario/droidpulse-optimizer/releases).
+Descarga el último instalador para Windows desde [GitHub Releases](https://github.com/jose-seminario/DroidPulse/releases).
 
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 

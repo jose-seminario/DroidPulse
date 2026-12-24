@@ -32,10 +32,10 @@ jobs:
         run: gradle assembleRelease --no-daemon
 
       - name: Package APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk DroidPulse-Android-v1.1.0.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk DroidPulse-Android.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: DroidPulse-Android-APK
-          path: DroidPulse-Android-v1.1.0.apk
+          path: DroidPulse-Android.apk

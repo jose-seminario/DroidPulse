@@ -406,6 +406,7 @@ class OptimizerEngine(
             val en = shell.exec("pm", "enable", pkg)
             if (en.ok && en.stdout.lowercase().contains("enabled")) ok = true
             shell.exec("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
+            shell.exec("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
             shell.exec("am", "set-standby-bucket", pkg, "active")
             if (ok) restored++ else failed.add(pkg)
         }
@@ -478,6 +479,7 @@ class OptimizerEngine(
         if (!Safety.isValidPackageName(pkg)) return "Paquete inválido."
         val res = shell.exec("pm", "enable", pkg)
         shell.exec("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
+        shell.exec("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
         shell.exec("am", "set-standby-bucket", pkg, "active")
         return if (res.ok && res.stdout.lowercase().contains("enabled")) {
             "Reactivada: $pkg"
@@ -535,6 +537,57 @@ class OptimizerEngine(
         shell.exec("settings", "put", "global", "animator_duration_scale", parseAnim(aa))
     }
 
+    fun trimCaches(): String {
+        val before = readLocalMetrics()
+        shell.exec("pm", "trim-caches", "999G")
+        val after = readLocalMetrics()
+        val freedMb = ((after.storageFreeGb - before.storageFreeGb) * 1024.0).coerceAtLeast(0.0).roundToInt()
+        return if (freedMb > 0) {
+            "Caché limpiada: +$freedMb MB de espacio libre real."
+        } else {
+            "Caché recortada (Android ya tenía el caché al mínimo o el cambio fue menor a 100 MB)."
+        }
+    }
+
+    /**
+     * Reads real last-used timestamps from Android's `dumpsys usagestats`.
+     * Never invents dates; returns empty string when Android has no usage record.
+     */
+    fun listUnusedApps(userPackages: List<String>): List<Pair<String, String>> {
+        val out = shell.exec("dumpsys", "usagestats").stdout
+        val lastUsedMap = mutableMapOf<String, Long>()
+        val pkgRegex = Regex("""package=([a-zA-Z0-9._-]+)""")
+        val timeRegex = Regex("""lastTimeUsed=(\d+)""")
+
+        for (line in out.lines()) {
+            if (!line.contains("package=") || !line.contains("lastTimeUsed=")) continue
+            val pkg = pkgRegex.find(line)?.groupValues?.getOrNull(1) ?: continue
+            val ts = timeRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: continue
+            val prev = lastUsedMap[pkg] ?: 0L
+            if (ts > prev) lastUsedMap[pkg] = ts
+        }
+
+        val now = System.currentTimeMillis()
+        val dayMs = 86_400_000L
+        return userPackages
+            .filter { it != context.packageName && !it.startsWith("moe.shizuku") }
+            .map { pkg ->
+                val ts = lastUsedMap[pkg] ?: 0L
+                val ageDays = if (ts in 1..now) ((now - ts) / dayMs).toInt() else -1
+                Triple(pkg, ts, ageDays)
+            }
+            .sortedBy { it.second }
+            .map { (pkg, _, ageDays) ->
+                val label = when {
+                    ageDays < 0 -> "Sin uso registrado"
+                    ageDays == 0 -> "Usada hoy"
+                    ageDays == 1 -> "Hace 1 día"
+                    else -> "Hace $ageDays días"
+                }
+                pkg to label
+            }
+    }
+
     fun activateGameTurbo(gamePkg: String, scalePct: Int, pausePkgs: List<String>): Pair<BackupSnapshot, String> {
         val protected = getDynamicProtected()
         val safePause = pausePkgs.distinct().filter { it != gamePkg && Safety.assertSafeToModify(it, protected) == null }
@@ -575,13 +628,19 @@ class OptimizerEngine(
         var paused = 0
         for (pkg in safePause) {
             if (shell.exec("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "ignore").ok) paused++
+            shell.exec("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "ignore")
             shell.exec("am", "set-standby-bucket", pkg, "restricted")
             shell.exec("am", "force-stop", pkg)
         }
         shell.exec("am", "kill-all")
-        shell.exec("pm", "trim-caches", "512M")
+        shell.exec("pm", "trim-caches", "999G")
 
         val compiled = if (gamePkg.isNotBlank() && Safety.isValidPackageName(gamePkg)) {
+            // Give exclusive priority to the selected game
+            shell.exec("cmd", "appops", "set", gamePkg, "RUN_IN_BACKGROUND", "allow")
+            shell.exec("cmd", "appops", "set", gamePkg, "RUN_ANY_IN_BACKGROUND", "allow")
+            shell.exec("am", "set-standby-bucket", gamePkg, "active")
+            shell.exec("dumpsys", "deviceidle", "whitelist", "+$gamePkg")
             val r = shell.exec("cmd", "package", "compile", "-m", "speed", gamePkg)
             r.ok
         } else {
@@ -607,8 +666,15 @@ class OptimizerEngine(
         for (pkg in backup.modifiedPackages) {
             if (Safety.isValidPackageName(pkg)) {
                 shell.exec("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
+                shell.exec("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow")
                 shell.exec("am", "set-standby-bucket", pkg, "active")
             }
+        }
+        // Clean up game Doze whitelist if backup label recorded a game package
+        val match = Regex("""\(([^)]+)\)""").find(backup.label)
+        val gamePkg = match?.groupValues?.getOrNull(1)
+        if (!gamePkg.isNullOrBlank() && Safety.isValidPackageName(gamePkg)) {
+            shell.exec("dumpsys", "deviceidle", "whitelist", "-$gamePkg")
         }
         return "Pantalla, animaciones y apps restauradas a la normalidad."
     }

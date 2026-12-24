@@ -43,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab = "radio"
     private var busy = false
     private var lastReport: Radiography? = null
+    private var lastUnused: List<Pair<String, String>> = emptyList()
     private var lastFindings: List<SecurityFinding> = emptyList()
     private var lastPing: PingReport? = null
     private var lastNet: NetworkStatus? = null
@@ -582,7 +583,16 @@ class MainActivity : AppCompatActivity() {
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
             })
-            row.addView(makeButton("Actualizar", cDark, cSky, cSky) { refreshAll() }.apply {
+            row.addView(makeButton("Limpiar caché", cDark, cSky, cSky) {
+                runTask {
+                    val msg = engine.trimCaches()
+                    lastReport = engine.generateRadiography()
+                    runOnUiThread { toast(msg) }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
+            })
+            row.addView(makeButton("Actualizar", cDark, cText, cBorder) { refreshAll() }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
             })
             addView(row)
@@ -688,6 +698,58 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
+
+        // Old / unused apps (real timestamps from dumpsys usagestats)
+        contentContainer.addView(makeCard(cSky).apply {
+            addView(sectionTitle("Apps viejas / sin usar (datos reales)", cSky))
+            addView(bodyText("Lee las fechas reales de uso de Android (usagestats) para detectar apps que casi nunca abres."))
+            addView(makeButton("Buscar apps viejas / sin usar", cDark, cSky, cSky) {
+                runTask {
+                    lastUnused = engine.listUnusedApps(rep.userPackages)
+                    runOnUiThread { toast("Analizadas ${lastUnused.size} apps de usuario.") }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)).apply {
+                    topMargin = dp(8)
+                }
+            })
+            lastUnused.take(15).forEach { (pkg, age) ->
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(6), 0, dp(2))
+                }
+                val infoCol = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                infoCol.addView(TextView(this@MainActivity).apply {
+                    text = pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                    setTextColor(cText)
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                })
+                infoCol.addView(TextView(this@MainActivity).apply {
+                    text = age
+                    setTextColor(cAmber)
+                    textSize = 11f
+                })
+                row.addView(infoCol)
+                row.addView(makeButton("Desinstalar", cDark, cRose, cRose) {
+                    runTask {
+                        val msg = engine.uninstallRiskyApp(pkg)
+                        lastUnused = lastUnused.filter { it.first != pkg }
+                        lastReport = engine.generateRadiography()
+                        runOnUiThread { toast(msg) }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
+                    setPadding(dp(10), 0, dp(10), 0)
+                    textSize = 11f
+                })
+                addView(row)
+            }
+        })
 
         contentContainer.addView(makeCard(cRose).apply {
             addView(sectionTitle("Protegidas (${reds.size})", cRose))

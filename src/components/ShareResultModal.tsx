@@ -115,7 +115,7 @@ export const ShareResultModal: React.FC<ShareResultModalProps> = ({
     ctx.fillText("Listo para Free Fire, COD Mobile y PUBG", 54, 748);
     ctx.fillStyle = "#64748B";
     ctx.font = "18px 'JetBrains Mono', monospace";
-    ctx.fillText("github.com/jose-seminario/droidpulse-optimizer", 54, 786);
+    ctx.fillText("github.com/jose-seminario/DroidPulse", 54, 786);
   }, [result, deviceName, gainedDisplay]);
 
   const handleDownload = () => {

@@ -11,16 +11,36 @@ android {
         applicationId = "com.droidpulse.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 110
-        versionName = "1.1.0"
+        versionCode = 111
+        versionName = "1.1.1"
+        resourceConfigurations += listOf("es")
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            // Signed with standard debug key so followers can install directly without Play Protect keystore errors.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // Signed with standard debug key so followers can install directly.
             // Replace with your own release keystore via GitHub Secrets when publishing to stores.
             signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/*.kotlin_module",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/androidx.*.version",
+                "DebugProbesKt.bin",
+            )
         }
     }
 
