@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.0)"
+        description: "Release tag (e.g. v1.1.1)"
         required: true
-        default: "v1.1.0"
+        default: "v1.1.1"
 
 permissions:
   contents: write
 
 jobs:
-  build-windows-and-web:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -57,7 +57,7 @@ jobs:
           node scripts/gen-icon.mjs
           npx tauri icon src-tauri/icons/app-icon.png -o src-tauri/icons
 
-      - name: Build frontend (web dist)
+      - name: Build frontend
         run: npm run build
 
       - name: Rust unit tests & check
@@ -74,19 +74,13 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "release-win" | Out-Null
           $exe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
-          Copy-Item $exe.FullName "release-win/DroidPulse-Windows-Setup.exe"
+          Copy-Item $exe.FullName "release-win/DroidPulseWindows.exe"
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: release-win/DroidPulse-Windows-Setup.exe
-
-      - name: Upload Web dist artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-web
-          path: dist/
+          path: release-win/DroidPulseWindows.exe
 
   build-android:
     runs-on: ubuntu-latest
@@ -112,16 +106,16 @@ jobs:
       - name: Stage Android APK
         run: |
           mkdir -p release-apk
-          cp android/app/build/outputs/apk/release/app-release.apk release-apk/DroidPulse-Android.apk
+          cp android/app/build/outputs/apk/release/app-release.apk release-apk/DroidPulseAndroid.apk
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-android
-          path: release-apk/DroidPulse-Android.apk
+          path: release-apk/DroidPulseAndroid.apk
 
   publish-release:
-    needs: [ build-windows-and-web, build-android ]
+    needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     steps:
       - name: Resolve release tag
@@ -138,66 +132,28 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: release-windows
-          path: bundle/windows
-
-      - name: Download Web dist
-        uses: actions/download-artifact@v4
-        with:
-          name: release-web
-          path: bundle/web-demo
+          path: out
 
       - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
           name: release-android
-          path: bundle/android
+          path: out
 
-      - name: Add README and build combined ZIP
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          printf '%s\n' \
-            "DroidPulse Optimizer - Paquete Completo" \
-            "=======================================" \
-            "" \
-            "Contenido:" \
-            "1) windows/DroidPulse-Windows-Setup.exe" \
-            "   Instalador oficial para Windows PC (incluye ADB). Conecta tu celular por USB" \
-            "   o Depuración inalámbrica y optimiza sin Root." \
-            "" \
-            "2) android/DroidPulse-Android.apk" \
-            "   App real para Android sin Root ni PC. Funciona con Shizuku (gratis, código" \
-            "   abierto) activado mediante Depuración inalámbrica (Android 11+)." \
-            "   Dentro de la app tienes el botón GUÍA con los pasos por marca." \
-            "" \
-            "3) web-demo/" \
-            "   Versión web estática (solo vista previa / Modo Demo; los navegadores no" \
-            "   pueden ejecutar ADB ni modificar el teléfono directamente)." \
-            "" \
-            "Repositorio oficial:" \
-            "https://github.com/jose-seminario/DroidPulse" \
-            > bundle/LEEME.txt
-
-          mkdir -p out
-          cp bundle/windows/DroidPulse-Windows-Setup.exe "out/DroidPulse-Windows-Setup-${TAG}.exe"
-          cp bundle/android/DroidPulse-Android.apk "out/DroidPulse-Android-${TAG}.apk"
-          (cd bundle && zip -r "../out/DroidPulse-${TAG}-Completo-Web-APK-PC.zip" windows android web-demo LEEME.txt)
-          (cd bundle && zip -r "../out/DroidPulse-${TAG}-Web-y-APK.zip" android web-demo LEEME.txt)
-          ls -lh out/
+      - name: Verify release files
+        run: ls -lh out/
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: DroidPulse Optimizer ${{ steps.meta.outputs.tag }} (PC + Android APK + Web)
+          name: DroidPulse ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           make_latest: "true"
           body: |
-            ### Descargas directas — ${{ steps.meta.outputs.tag }}
-            - **`DroidPulse-${{ steps.meta.outputs.tag }}-Web-y-APK.zip`** — APK Android funcional + versión web (`web-demo/`) + `LEEME.txt`
-            - **`DroidPulse-${{ steps.meta.outputs.tag }}-Completo-Web-APK-PC.zip`** — Paquete completo: Instalador Windows `.exe` + APK Android + versión web + `LEEME.txt`
-            - **`DroidPulse-Android-${{ steps.meta.outputs.tag }}.apk`** — Instalación directa en Android (usa **Shizuku** sin Root; incluye **GUÍA** paso a paso por marca dentro de la app)
-            - **`DroidPulse-Windows-Setup-${{ steps.meta.outputs.tag }}.exe`** — Instalador para Windows PC (incluye `adb.exe`)
-
-            > **Nota transparente:** la carpeta `web-demo/` es una vista previa interactiva (Modo Demo) porque un navegador no tiene acceso a `adb`. Para optimizar un teléfono real sin Root usa **el instalador de Windows `.exe`** o **el APK Android con Shizuku**.
+            ### Descargas oficiales — ${{ steps.meta.outputs.tag }}
+            - **`DroidPulseAndroid.apk`** — App ultraligera para Android sin Root (usa **Shizuku**; incluye **GUÍA** paso a paso por marca dentro de la app).
+            - **`DroidPulseWindows.exe`** — Instalador oficial para Windows PC (incluye `adb.exe`).
           files: |
-            out/*
+            out/DroidPulseAndroid.apk
+            out/DroidPulseWindows.exe
