@@ -1,0 +1,12 @@
+<resources>
+    <color name="dp_bg">#0A0C10</color>
+    <color name="dp_surface">#11151C</color>
+    <color name="dp_surface_dark">#0B0E13</color>
+    <color name="dp_border">#222834</color>
+    <color name="dp_emerald">#10B981</color>
+    <color name="dp_sky">#38BDF8</color>
+    <color name="dp_amber">#F59E0B</color>
+    <color name="dp_rose">#EF4444</color>
+    <color name="dp_text">#E6EDF3</color>
+    <color name="dp_muted">#94A3B8</color>
+</resources>

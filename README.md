@@ -17,6 +17,11 @@ Optimizador gamer e inteligente para celulares Android (gama baja/media) desde W
 ## Compilación automática en la nube
 Al hacer push a GitHub, el workflow `.github/workflows/build.yml` descarga automáticamente `adb.exe` oficial, verifica el código Rust (`cargo check`) y genera un único instalador `.exe` en **Actions → Artifacts**.
 
+## Versión Android (APK sin Root)
+La carpeta `android/` contiene **DroidPulse para Android** (Kotlin + Material 3 + **Shizuku**). Usa el mismo catálogo `bloatware_db.json` y el mismo semáforo de protección que la app de Windows.
+
+Como Android no permite a una app normal ejecutar comandos ADB por sí sola sin Root, el APK se conecta a **Shizuku** (gratis, código abierto, activado con *Depuración inalámbrica* en Android 11+). El workflow `.github/workflows/build-android.yml` compila automáticamente `DroidPulse-Android-v1.1.0.apk` en **Actions → Artifacts**.
+
 ## Descargas
 Descarga el último instalador para Windows desde [GitHub Releases](https://github.com/jose-seminario/droidpulse-optimizer/releases).
 

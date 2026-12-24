@@ -9,4 +9,8 @@ src-tauri/icons/*.icns
 src-tauri/icons/ios/
 src-tauri/icons/android/
 src-tauri/gen/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/bloatware_db.json
 .DS_Store
