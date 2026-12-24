@@ -135,6 +135,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
+            fitsSystemWindows = true
         }
 
         // Top Bar
@@ -582,7 +583,8 @@ class MainActivity : AppCompatActivity() {
                     android.R.layout.simple_spinner_dropdown_item,
                     scales.map { it.second }
                 )
-                setSelection(scales.indexOfFirst { it.first == selectedScalePct }.coerceAtLeast(2))
+                val sIdx = scales.indexOfFirst { it.first == selectedScalePct }
+                setSelection(if (sIdx >= 0) sIdx else 2)
             }
             addView(scaleSpinner)
 
