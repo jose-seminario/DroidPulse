@@ -46,11 +46,13 @@ class MainActivity : AppCompatActivity() {
     private var lastFindings: List<SecurityFinding> = emptyList()
     private var lastPing: PingReport? = null
     private var lastNet: NetworkStatus? = null
+    private var xiaomiSecMissing = false
     private var activeTurboBackup: BackupSnapshot? = null
     private val selectedYellow = mutableSetOf<String>()
     private var selectedGamePkg: String = ""
     private var selectedScalePct: Int = 75
     private var selectedDns = "cloudflare"
+    private var selectedBrandGuide = "xiaomi"
 
     private val cBg = Color.parseColor("#0A0C10")
     private val cSurface = Color.parseColor("#11151C")
@@ -95,6 +97,14 @@ class MainActivity : AppCompatActivity() {
         Shizuku.addRequestPermissionResultListener(permListener)
         Shizuku.addBinderReceivedListenerSticky(binderListener)
         Shizuku.addBinderDeadListener(deadListener)
+
+        val b = Build.BRAND.lowercase()
+        selectedBrandGuide = when {
+            b.contains("samsung") -> "samsung"
+            b.contains("motorola") || b.contains("moto") -> "motorola"
+            b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") -> "xiaomi"
+            else -> "generic"
+        }
 
         buildRootUi()
         updateStatusBar()
@@ -289,6 +299,7 @@ class MainActivity : AppCompatActivity() {
         runTask {
             val rep = engine.generateRadiography()
             val net = engine.getNetworkStatus()
+            xiaomiSecMissing = engine.checkXiaomiSecurityMissing()
             lastReport = rep
             lastNet = net
             if (selectedGamePkg.isBlank() && rep.games.isNotEmpty()) {
@@ -297,47 +308,173 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun brandGuideSteps(brandId: String): Triple<String, List<String>, String> {
+        return when (brandId) {
+            "samsung" -> Triple(
+                "Samsung Galaxy (One UI)",
+                listOf(
+                    "1. Abre Ajustes → Acerca del teléfono → Información de software.",
+                    "2. Toca 7 veces seguidas en 'Número de compilación' hasta activar Opciones de desarrollador.",
+                    "3. Regresa a Ajustes → Opciones de desarrollador.",
+                    "4. Activa 'Depuración inalámbrica' (necesitas estar en Wi-Fi para vincular).",
+                    "5. Abre Shizuku → 'Emparejamiento' → 'Opciones de desarrollador' → 'Vincular con código de emparejamiento'.",
+                    "6. Escribe el código de 6 dígitos en la notificación de Shizuku y pulsa 'Iniciar'.",
+                    "7. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "Consejo Samsung: no hace falta cable ni PC. Si reinicias el teléfono, solo vuelve a abrir Shizuku y pulsa 'Iniciar'."
+            )
+            "motorola" -> Triple(
+                "Motorola (MyUX / Android Puro)",
+                listOf(
+                    "1. Abre Configuración → Acerca del teléfono y toca 7 veces 'Número de compilación'.",
+                    "2. Entra a Sistema → Opciones para desarrolladores.",
+                    "3. Activa 'Depuración inalámbrica' conectado a Wi-Fi.",
+                    "4. Abre Shizuku → 'Emparejamiento' → ingresa el código de 6 dígitos en la notificación.",
+                    "5. Pulsa 'Iniciar' en Shizuku.",
+                    "6. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "Consejo Motorola: usa Wi-Fi durante la vinculación inicial de Shizuku (después funciona sin PC ni Root)."
+            )
+            "generic" -> Triple(
+                "Otro Android (Realme, Honor, Vivo, Oppo)",
+                listOf(
+                    "1. Abre Ajustes → Acerca del dispositivo y toca 7 veces 'Número de compilación'.",
+                    "2. Ve a Sistema o Ajustes adicionales → Opciones de desarrollador.",
+                    "3. Activa 'Depuración inalámbrica' (si existe, activa también 'Desactivar monitoreo de permisos').",
+                    "4. Abre Shizuku → 'Emparejamiento' → vincula con el código de 6 dígitos.",
+                    "5. Pulsa 'Iniciar' en Shizuku.",
+                    "6. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "Si tu Android es 10 o anterior, Shizuku necesita activarse una vez conectándolo a una PC con el comando ADB que muestra Shizuku."
+            )
+            else -> Triple(
+                "Xiaomi / Redmi / POCO (MIUI / HyperOS)",
+                listOf(
+                    "1. Abre Ajustes → Sobre el teléfono y toca 7 veces 'Versión de MIUI / HyperOS'.",
+                    "2. Ve a Ajustes adicionales → Opciones de desarrollador.",
+                    "3. Activa 'Depuración USB' Y TAMBIÉN 'Depuración USB (Ajustes de seguridad)' (necesita cuenta Mi y datos/SIM).",
+                    "4. Activa 'Depuración inalámbrica' conectado a Wi-Fi.",
+                    "5. Abre Shizuku → 'Emparejamiento' → 'Vincular dispositivo con código' y pon los 6 dígitos en la notificación de Shizuku.",
+                    "6. Pulsa 'Iniciar' en Shizuku.",
+                    "7. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "IMPORTANTE Xiaomi: sin el segundo interruptor 'Depuración USB (Ajustes de seguridad)', Android bloquea el Modo Juego Turbo y los cambios de Red/DNS."
+            )
+        }
+    }
+
+    private fun buildBrandSelector(onPicked: (String) -> Unit): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
+            val brands = listOf(
+                "xiaomi" to "Xiaomi",
+                "samsung" to "Samsung",
+                "motorola" to "Moto",
+                "generic" to "Otro",
+            )
+            brands.forEachIndexed { idx, (id, label) ->
+                val active = selectedBrandGuide == id
+                val tv = TextView(this@MainActivity).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    textSize = 11f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (active) cBg else cMuted)
+                    background = boxBg(if (active) cEmerald else cDark, if (active) cEmerald else cBorder, 6)
+                    setPadding(dp(4), dp(7), dp(4), dp(7))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < brands.lastIndex) rightMargin = dp(5)
+                    }
+                    setOnClickListener {
+                        selectedBrandGuide = id
+                        onPicked(id)
+                    }
+                }
+                addView(tv)
+            }
+        }
+    }
+
     private fun requireShizukuCard(): View {
         val st = shell.status()
+        val (brandTitle, steps, tip) = brandGuideSteps(selectedBrandGuide)
         return makeCard(cAmber).apply {
-            addView(sectionTitle("Paso único: conectar Shizuku (Sin Root)", cAmber))
+            addView(sectionTitle("Configuración rápida (sin Root ni PC)", cAmber))
             addView(bodyText(
                 when (st) {
                     ShizukuStatus.NOT_INSTALLED ->
-                        "Android exige privilegios de depuración (ADB shell) para limpiar bloatware, ajustar DNS o cambiar resolución sin Root.\n\n1. Instala Shizuku (gratis, código abierto).\n2. Activa Opciones de desarrollador → Depuración inalámbrica y vincula Shizuku.\n3. Vuelve aquí y pulsa Conectar."
+                        "Para limpiar bloatware, cambiar DNS o escalar resolución sin Root, Android exige permisos de depuración (ADB). DroidPulse los obtiene usando Shizuku (gratis y código abierto)."
                     ShizukuStatus.NOT_RUNNING ->
-                        "Shizuku ya está instalado, solo falta iniciarlo.\n\n1. Abre Shizuku.\n2. Pulsa Iniciar vía Depuración inalámbrica.\n3. Vuelve aquí."
+                        "Shizuku ya está instalado. Solo falta abrirlo y activarlo con Depuración inalámbrica."
                     else ->
-                        "Shizuku está activo. Solo pulsa el botón para autorizar DroidPulse."
+                        "Shizuku ya está activo. Toca 'Autorizar DroidPulse' para empezar."
                 }
             ))
+
+            if (st != ShizukuStatus.PERMISSION_REQUIRED) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Selecciona tu marca para ver los pasos exactos:"
+                    setTextColor(cText)
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(0, dp(10), 0, dp(2))
+                })
+                addView(buildBrandSelector { render() })
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = boxBg(cDark, cBorder, 8)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    addView(TextView(this@MainActivity).apply {
+                        text = brandTitle
+                        setTextColor(cEmerald)
+                        textSize = 12f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(0, 0, 0, dp(4))
+                    })
+                    steps.forEach { step ->
+                        addView(TextView(this@MainActivity).apply {
+                            text = step
+                            setTextColor(cText)
+                            textSize = 11.5f
+                            setPadding(0, dp(2), 0, dp(2))
+                        })
+                    }
+                    addView(TextView(this@MainActivity).apply {
+                        text = tip
+                        setTextColor(cAmber)
+                        textSize = 11f
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                })
+            }
+
             val btnRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(10), 0, 0)
             }
             when (st) {
                 ShizukuStatus.NOT_INSTALLED -> {
-                    btnRow.addView(makeButton("Descargar Shizuku", cEmerald, cBg) {
+                    btnRow.addView(makeButton("1. Descargar Shizuku", cEmerald, cBg) {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
                     })
-                    btnRow.addView(makeButton("Ajustes dev", cDark, cText, cBorder) {
+                    btnRow.addView(makeButton("2. Opc. desarrollador", cDark, cText, cBorder) {
                         openDevSettings()
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
                     })
                 }
                 ShizukuStatus.NOT_RUNNING -> {
-                    btnRow.addView(makeButton("Abrir Shizuku", cEmerald, cBg) {
+                    btnRow.addView(makeButton("1. Abrir Shizuku", cEmerald, cBg) {
                         val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
                         if (launch != null) startActivity(launch) else toast("No se pudo abrir Shizuku.")
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
                     })
-                    btnRow.addView(makeButton("Reverificar", cDark, cText, cBorder) {
-                        updateStatusBar()
-                        if (shell.status() == ShizukuStatus.READY) refreshAll() else render()
+                    btnRow.addView(makeButton("2. Opc. desarrollador", cDark, cText, cBorder) {
+                        openDevSettings()
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
                     })
@@ -351,6 +488,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             addView(btnRow)
+
+            addView(makeButton("Ver guía completa paso a paso", cDark, cSky, cSky) {
+                showGuideDialog()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
+                    topMargin = dp(8)
+                }
+            })
         }
     }
 
@@ -372,6 +517,24 @@ class MainActivity : AppCompatActivity() {
             val m = engine.readLocalMetrics()
             contentContainer.addView(makeMetricsCard(Build.BRAND, Build.MODEL, Build.VERSION.RELEASE, m))
             return
+        }
+
+        if (xiaomiSecMissing) {
+            contentContainer.addView(makeCard(cAmber).apply {
+                addView(sectionTitle("Xiaomi / HyperOS: falta permiso de seguridad", cAmber))
+                addView(bodyText("Activa 'Opciones de desarrollador → Depuración USB (Ajustes de seguridad)' para usar Modo Juego Turbo y Red/DNS sin bloqueos."))
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(8), 0, 0)
+                }
+                row.addView(makeButton("Abrir Ajustes dev", cAmber, cBg) { openDevSettings() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+                })
+                row.addView(makeButton("Reverificar", cDark, cText, cBorder) { refreshAll() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                })
+                addView(row)
+            })
         }
 
         when (activeTab) {
@@ -756,20 +919,107 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showGuideDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("Guía rápida — DroidPulse Android")
-            .setMessage(
-                "1. Abre Shizuku y actívalo con Depuración inalámbrica (solo la primera vez, sin Root).\n\n" +
-                    "2. Pulsa 'Autorizar DroidPulse'.\n\n" +
-                    "3. Inicio: mira RAM/temp reales y libera RAM.\n" +
-                    "4. Semáforo: limpia basura segura (Verde) o apps opcionales (Amarillo).\n" +
-                    "5. Turbo: escala resolución temporal y pausa apps pesadas al jugar.\n" +
-                    "6. Red: cambia DNS privado y mide tu Ping real.\n" +
-                    "7. Seguridad: detecta APKs externos con permisos peligrosos.\n\n" +
-                    "Todo crea respaldo local antes de cambiar nada."
-            )
-            .setPositiveButton("Entendido", null)
-            .show()
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cBg)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        lateinit var dialog: AlertDialog
+
+        fun rebuildGuide() {
+            box.removeAllViews()
+            val (brandTitle, steps, tip) = brandGuideSteps(selectedBrandGuide)
+
+            box.addView(sectionTitle("Cómo activar DroidPulse (sin Root ni PC)", cEmerald))
+            box.addView(bodyText(
+                "DroidPulse Android tiene las mismas funciones reales que la versión de Windows. " +
+                    "Solo necesita activarse una vez mediante Shizuku y la Depuración inalámbrica de Android."
+            ))
+
+            box.addView(TextView(this).apply {
+                text = "1. Elige la marca de tu celular"
+                setTextColor(cSky)
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(12), 0, dp(2))
+            })
+            box.addView(buildBrandSelector { rebuildGuide() })
+
+            box.addView(makeCard(cEmerald).apply {
+                addView(sectionTitle(brandTitle, cEmerald))
+                steps.forEach { s ->
+                    addView(TextView(this@MainActivity).apply {
+                        text = s
+                        setTextColor(cText)
+                        textSize = 12f
+                        setPadding(0, dp(3), 0, dp(3))
+                    })
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = tip
+                    setTextColor(cAmber)
+                    textSize = 11.5f
+                    setPadding(0, dp(6), 0, 0)
+                })
+            })
+
+            box.addView(makeCard(cSky).apply {
+                addView(sectionTitle("2. Qué hace cada pestaña", cSky))
+                val items = listOf(
+                    "Inicio" to "Lee RAM, almacenamiento, temperatura y procesos reales en vivo. Incluye botón 'Liberar RAM'.",
+                    "Semáforo" to "Verde: basura segura. Amarillo: apps opcionales que tú marcas. Rojo: sistema vital bloqueado para no dañar tu teléfono.",
+                    "Turbo" to "Baja temporalmente la resolución (ej. 75%), pausa apps pesadas y pre-compila tu juego. Se restaura en 1 clic.",
+                    "Red" to "Activa DNS privado (Cloudflare / AdGuard / Google), restringe datos de fondo en redes medidas y mide tu Ping y Jitter reales.",
+                    "Seguridad" to "Escanea APKs instalados fuera de tiendas oficiales (incluye APK manual) con permisos peligrosos.",
+                    "Restaurar" to "Botón rojo arriba a la derecha. Recupera apps limpiadas y pantalla usando el respaldo guardado en tu teléfono.",
+                )
+                items.forEach { (title, desc) ->
+                    addView(TextView(this@MainActivity).apply {
+                        text = "• $title: $desc"
+                        setTextColor(cText)
+                        textSize = 11.5f
+                        setPadding(0, dp(3), 0, dp(3))
+                    })
+                }
+            })
+
+            box.addView(makeCard(cBorder).apply {
+                addView(sectionTitle("3. Dudas frecuentes", cAmber))
+                addView(bodyText(
+                    "• ¿Necesito Root? NO. Todo funciona sin Root y sin perder garantía.\n" +
+                        "• ¿Necesito PC? NO en Android 11+ (se activa con Depuración inalámbrica).\n" +
+                        "• ¿Qué pasa si reinicio el celular? Solo abre Shizuku y vuelve a pulsar 'Iniciar'.\n" +
+                        "• ¿Dónde se guardan los respaldos? En el almacenamiento interno de DroidPulse (si desinstalas la app, se borran)."
+                ))
+            })
+
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(4), 0, dp(8))
+            }
+            actions.addView(makeButton("Opciones dev", cDark, cText, cBorder) { openDevSettings() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) }
+            })
+            actions.addView(makeButton("Descargar Shizuku", cDark, cSky, cSky) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            })
+            box.addView(actions)
+
+            box.addView(makeButton("Entendido", cEmerald, cBg) { dialog.dismiss() }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
+            })
+        }
+
+        scroll.addView(box)
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Guía — DroidPulse Android")
+            .setView(scroll)
+            .create()
+        rebuildGuide()
+        dialog.show()
     }
 
     private fun showInfo(title: String, msg: String) {

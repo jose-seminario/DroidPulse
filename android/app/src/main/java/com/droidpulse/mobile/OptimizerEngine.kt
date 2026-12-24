@@ -219,6 +219,21 @@ class OptimizerEngine(
         return map.mapValues { ((it.value * 10.0).roundToInt()) / 10.0 }
     }
 
+    fun isXiaomiDevice(): Boolean {
+        val b = Build.BRAND.lowercase()
+        val m = Build.MANUFACTURER.lowercase()
+        return b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") ||
+            m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
+    }
+
+    /** Non-destructive check for Xiaomi's extra "USB debugging (Security settings)" toggle. */
+    fun checkXiaomiSecurityMissing(): Boolean {
+        if (!isXiaomiDevice()) return false
+        val current = shell.exec("settings", "get", "global", "window_animation_scale")
+        val valStr = current.stdout.trim().takeIf { it.toFloatOrNull() != null } ?: "1.0"
+        return !shell.exec("settings", "put", "global", "window_animation_scale", valStr).ok
+    }
+
     fun generateRadiography(): Radiography {
         val db = loadDatabase()
         val local = readLocalMetrics()
