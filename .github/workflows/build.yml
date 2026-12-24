@@ -3,6 +3,9 @@ name: Build DroidPulse Windows Installer
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - "android/**"
+      - ".github/workflows/build-android.yml"
   workflow_dispatch:
 
 jobs:

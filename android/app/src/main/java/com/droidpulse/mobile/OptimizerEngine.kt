@@ -504,9 +504,8 @@ class OptimizerEngine(
 
     private fun parseSizePair(raw: String, preferOverride: Boolean): Pair<Int, Int>? {
         val tag = if (preferOverride) "Override size" else "Physical size"
-        val line = raw.lines().firstOrNull { it.contains(tag) }
-            ?: if (!preferOverride) raw.lines().firstOrNull { it.contains("x") && it.contains(":") } else null
-            ?: return null
+        val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains("x") && it.contains(":") } else null
+        val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
         val dim = line.substringAfter(':').trim().split('x')
         if (dim.size != 2) return null
         val w = dim[0].trim().toIntOrNull() ?: return null
@@ -516,9 +515,8 @@ class OptimizerEngine(
 
     private fun parseDensity(raw: String, preferOverride: Boolean): Int? {
         val tag = if (preferOverride) "Override density" else "Physical density"
-        val line = raw.lines().firstOrNull { it.contains(tag) }
-            ?: if (!preferOverride) raw.lines().firstOrNull { it.contains(":") } else null
-            ?: return null
+        val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains(":") } else null
+        val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
         return line.substringAfter(':').trim().toIntOrNull()
     }
 
