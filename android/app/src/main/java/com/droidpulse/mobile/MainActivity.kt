@@ -109,6 +109,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashRecorder()
         try {
             shell = ShizukuShell(this)
             engine = OptimizerEngine(this, shell)
@@ -130,6 +131,7 @@ class MainActivity : Activity() {
             updateStatusBar()
             render()
 
+            checkAndShowPreviousCrash()
             registerShizukuListenersSafely()
 
             if (shell.status() == ShizukuStatus.READY && lastReport == null && !busy) {
@@ -394,8 +396,125 @@ class MainActivity : Activity() {
         statusText?.text = label
     }
 
+    private fun installCrashRecorder() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val report = buildString {
+                    append("${throwable.javaClass.name}: ${throwable.message}\n")
+                    append("Device: ${Build.BRAND} ${Build.MODEL} • Android ${Build.VERSION.RELEASE}\n")
+                    append(throwable.stackTrace.take(15).joinToString("\n"))
+                }
+                java.io.File(filesDir, "last_crash.txt").writeText(report)
+            } catch (_: Throwable) {
+            }
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun checkAndShowPreviousCrash() {
+        try {
+            val file = java.io.File(filesDir, "last_crash.txt")
+            if (!file.exists()) return
+            val detail = file.readText().take(2000)
+            file.delete()
+            newDialogBuilder()
+                .setTitle("Se detectó un cierre anterior")
+                .setMessage("La última vez la app se cerró inesperadamente. Copia este detalle si quieres reportarlo:\n\n$detail")
+                .setPositiveButton("Copiar detalle") { _, _ ->
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("DroidPulse Crash", detail))
+                        toast("Detalle copiado al portapapeles.")
+                    } catch (_: Throwable) {
+                    }
+                }
+                .setNegativeButton("Cerrar", null)
+                .show()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun runDiagnosticAction(action: DiagnosticAction) {
+        when (action) {
+            DiagnosticAction.OPEN_DEV_SETTINGS -> openDevSettings()
+            DiagnosticAction.OPEN_SHIZUKU -> {
+                val launch = try {
+                    packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                } catch (_: Throwable) {
+                    null
+                }
+                if (launch != null) {
+                    safeStartActivity(launch)
+                } else {
+                    safeStartActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")),
+                        "Busca 'Shizuku' en Google Play Store."
+                    )
+                }
+            }
+            DiagnosticAction.DOWNLOAD_SHIZUKU -> safeStartActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")),
+                "Busca 'Shizuku' en Google Play Store."
+            )
+            DiagnosticAction.REQUEST_PERMISSION -> {
+                val err = shell.requestPermission(REQ_SHIZUKU)
+                if (err != null) showErrorOrPopup(err) else if (shell.status() == ShizukuStatus.READY) refreshAll()
+            }
+            DiagnosticAction.RECHECK -> {
+                updateStatusBar()
+                if (shell.status() == ShizukuStatus.READY) refreshAll() else render()
+            }
+            DiagnosticAction.NONE -> {}
+        }
+    }
+
+    private fun showIssuePopup(issue: DiagnosticIssue) {
+        if (!isAlive()) return
+        try {
+            val builder = newDialogBuilder()
+                .setTitle(issue.title)
+                .setMessage(issue.message)
+            if (issue.action != DiagnosticAction.NONE && !issue.actionLabel.isNullOrBlank()) {
+                builder.setPositiveButton(issue.actionLabel) { _, _ -> runDiagnosticAction(issue.action) }
+                builder.setNegativeButton("Cerrar", null)
+            } else {
+                builder.setPositiveButton("Entendido", null)
+            }
+            builder.show()
+        } catch (_: Throwable) {
+            toast("${issue.title}: ${issue.message}")
+        }
+    }
+
+    private fun showErrorOrPopup(raw: String) {
+        val isXiaomi = try {
+            engine.isXiaomiDevice()
+        } catch (_: Throwable) {
+            false
+        }
+        val issue = Diagnostics.classifyShellError(raw, isXiaomi)
+        if (issue != null) {
+            showIssuePopup(issue)
+        } else if (raw.isNotBlank()) {
+            showIssuePopup(
+                DiagnosticIssue(
+                    title = "No se pudo completar",
+                    message = raw.take(600),
+                )
+            )
+        }
+    }
+
     private fun runTask(task: () -> Unit) {
         if (busy) return
+        val st = shell.status()
+        if (st != ShizukuStatus.READY) {
+            showIssuePopup(Diagnostics.forShizukuStatus(st))
+            updateStatusBar()
+            render()
+            return
+        }
         busy = true
         loadingBar?.visibility = View.VISIBLE
         try {
@@ -403,7 +522,7 @@ class MainActivity : Activity() {
                 try {
                     task()
                 } catch (t: Throwable) {
-                    safeUi { toast("Error: ${t.message ?: t.javaClass.simpleName}") }
+                    safeUi { showErrorOrPopup(t.message ?: t.javaClass.simpleName) }
                 } finally {
                     runOnUiThread {
                         busy = false
@@ -420,7 +539,7 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             busy = false
             loadingBar?.visibility = View.GONE
-            toast("No se pudo iniciar tarea: ${t.message}")
+            showErrorOrPopup(t.message ?: "No se pudo iniciar la tarea.")
         }
     }
 
@@ -816,7 +935,14 @@ class MainActivity : Activity() {
                         val msg = engine.applyCleanup(chosen)
                         selectedYellow.clear()
                         lastReport = engine.generateRadiography()
-                        safeUi { showInfo("Resultado de limpieza", msg) }
+                        safeUi {
+                            if (msg.contains("Fallaron") || msg.contains("BLOQUEADO") || msg.contains("No hay apps")) {
+                                val issue = Diagnostics.classifyShellError(msg, engine.isXiaomiDevice())
+                                if (issue != null) showIssuePopup(issue) else showInfo("Resultado de limpieza", msg)
+                            } else {
+                                showInfo("Resultado de limpieza", msg)
+                            }
+                        }
                     }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)).apply {
@@ -852,7 +978,9 @@ class MainActivity : Activity() {
                         runTask {
                             val msg = engine.enableApp(pkg)
                             lastReport = engine.generateRadiography()
-                            safeUi { toast(msg) }
+                            safeUi {
+                                if (msg.startsWith("No se pudo")) showErrorOrPopup(msg) else toast(msg)
+                            }
                         }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
@@ -869,7 +997,26 @@ class MainActivity : Activity() {
             addView(makeButton("Buscar apps viejas / sin usar", cDark, cSky, cSky) {
                 runTask {
                     lastUnused = engine.listUnusedApps(rep.userPackages)
-                    safeUi { toast("Analizadas ${lastUnused.size} apps de usuario.") }
+                    safeUi {
+                        val hasHistory = lastUnused.any { it.second != "Sin uso registrado" }
+                        if (lastUnused.isEmpty()) {
+                            showIssuePopup(
+                                DiagnosticIssue(
+                                    title = "No se detectaron apps de usuario",
+                                    message = "Tu sistema no reportó apps instaladas por el usuario en este momento.",
+                                )
+                            )
+                        } else if (!hasHistory) {
+                            showIssuePopup(
+                                DiagnosticIssue(
+                                    title = "Sin historial de uso disponible",
+                                    message = "No es un fallo de DroidPulse: Android aún no guardó fechas de uso recientes (pasa tras reiniciar o en algunas ROMs). Igual te listamos tus apps para que revises cuáles ya no usas.",
+                                )
+                            )
+                        } else {
+                            toast("Analizadas ${lastUnused.size} apps de usuario.")
+                        }
+                    }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)).apply {
@@ -903,7 +1050,9 @@ class MainActivity : Activity() {
                         val msg = engine.uninstallRiskyApp(pkg)
                         lastUnused = lastUnused.filter { it.first != pkg }
                         lastReport = engine.generateRadiography()
-                        safeUi { toast(msg) }
+                        safeUi {
+                            if (msg.startsWith("No se pudo") || msg.startsWith("BLOQUEADO")) showErrorOrPopup(msg) else toast(msg)
+                        }
                     }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
@@ -990,6 +1139,15 @@ class MainActivity : Activity() {
             addView(makeButton("Activar Modo Juego Turbo", cEmerald, cBg) {
                 val chosenGame = gameOptions.getOrNull(spinner.selectedItemPosition)?.second ?: ""
                 val chosenScale = scales.getOrNull(scaleSpinner.selectedItemPosition)?.first ?: 75
+                if (chosenGame.isBlank() && chosenScale < 100) {
+                    showIssuePopup(
+                        DiagnosticIssue(
+                            title = "Falta elegir un juego",
+                            message = "Para bajar la resolución al $chosenScale% de forma segura (sin encoger la pantalla del celular ni desconectar Shizuku), primero selecciona un juego en el paso 1.\n\nSi solo quieres bloquear apps en segundo plano y animaciones, elige '100% Nativa'.",
+                        )
+                    )
+                    return@makeButton
+                }
                 selectedGamePkg = chosenGame
                 selectedScalePct = chosenScale
                 val pauseApps = rep.apps.filter { !it.isSystem && it.level != "red" && it.pkg != chosenGame }.map { it.pkg }
@@ -1061,7 +1219,13 @@ class MainActivity : Activity() {
                 runTask {
                     val msg = engine.applyNetworkBoost(selectedDns, selectedGamePkg.ifBlank { null }, cbRestrict.isChecked, cbWifi.isChecked)
                     lastNet = engine.getNetworkStatus()
-                    safeUi { toast(msg) }
+                    safeUi {
+                        if (msg.contains("No se pudo") || msg.contains("avisos")) {
+                            showErrorOrPopup(msg)
+                        } else {
+                            toast(msg)
+                        }
+                    }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
@@ -1088,7 +1252,7 @@ class MainActivity : Activity() {
                 runTask {
                     val res = engine.measurePing(h)
                     res.onSuccess { lastPing = it }
-                    res.onFailure { err -> safeUi { toast(err.message ?: "Error en ping") } }
+                    res.onFailure { err -> safeUi { showErrorOrPopup(err.message ?: "Error en ping") } }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply {
@@ -1136,7 +1300,9 @@ class MainActivity : Activity() {
                         runTask {
                             val msg = engine.uninstallRiskyApp(f.pkg)
                             lastFindings = lastFindings.filter { it.pkg != f.pkg }
-                            safeUi { toast(msg) }
+                            safeUi {
+                                if (msg.startsWith("No se pudo") || msg.startsWith("BLOQUEADO")) showErrorOrPopup(msg) else toast(msg)
+                            }
                         }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {

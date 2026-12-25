@@ -65,4 +65,27 @@ class SafetyAndParserTest {
         assertEquals("0.65", OptimizerEngine.downscaleFactorForPercent(65))
         assertEquals("0.7", OptimizerEngine.fallbackFactorForPercent(75))
     }
+
+    @Test
+    fun classifiesCommonMissingRequirementsIntoFriendlyPopups() {
+        val xiaomi = Diagnostics.classifyShellError("SecurityException: WRITE_SECURE_SETTINGS", true)
+        assertNotNull(xiaomi)
+        assertTrue(xiaomi!!.title.contains("Xiaomi"))
+        assertEquals(DiagnosticAction.OPEN_DEV_SETTINGS, xiaomi.action)
+
+        val other = Diagnostics.classifyShellError("java.lang.SecurityException: Permission Denial", false)
+        assertNotNull(other)
+        assertTrue(other!!.message.contains("Tecno Spark"))
+        assertEquals(DiagnosticAction.OPEN_DEV_SETTINGS, other.action)
+
+        val shizuku = Diagnostics.classifyShellError("Shizuku no está conectado o no tiene permiso.", false)
+        assertNotNull(shizuku)
+        assertEquals(DiagnosticAction.OPEN_SHIZUKU, shizuku!!.action)
+
+        val net = Diagnostics.classifyShellError("Sin respuesta de 1.1.1.1 (100.0% pérdida)", false)
+        assertNotNull(net)
+        assertTrue(net!!.title.contains("internet"))
+
+        assertNull(Diagnostics.classifyShellError("Success", false))
+    }
 }
