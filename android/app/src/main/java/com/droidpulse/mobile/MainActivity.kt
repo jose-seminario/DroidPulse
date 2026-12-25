@@ -1,5 +1,10 @@
 package com.droidpulse.mobile
 
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -11,6 +16,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -20,13 +26,12 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
 import rikka.shizuku.Shizuku
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
     private val REQ_SHIZUKU = 4201
     private val bg = Executors.newSingleThreadExecutor()
@@ -34,11 +39,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shell: ShizukuShell
     private lateinit var engine: OptimizerEngine
 
-    private lateinit var contentContainer: LinearLayout
-    private lateinit var statusDot: View
-    private lateinit var statusText: TextView
-    private lateinit var loadingBar: ProgressBar
+    private var contentContainer: LinearLayout? = null
+    private var statusDot: View? = null
+    private var statusText: TextView? = null
+    private var loadingBar: ProgressBar? = null
     private val tabButtons = mutableMapOf<String, TextView>()
+
+    @Volatile
+    private var uiReady = false
+    private var listenersRegistered = false
 
     private var activeTab = "radio"
     private var busy = false
@@ -67,24 +76,31 @@ class MainActivity : AppCompatActivity() {
     private val cMuted = Color.parseColor("#94A3B8")
 
     private val permListener = Shizuku.OnRequestPermissionResultListener { code, result ->
-        if (code == REQ_SHIZUKU && result == PackageManager.PERMISSION_GRANTED) {
-            toast("Shizuku autorizado. Cargando datos reales...")
-            refreshAll()
-        } else {
-            toast("Se necesita permiso de Shizuku para optimizar sin Root.")
-            render()
+        safeUi {
+            if (code == REQ_SHIZUKU && result == PackageManager.PERMISSION_GRANTED) {
+                toast("Shizuku autorizado. Cargando datos reales...")
+                refreshAll()
+            } else {
+                toast("Se necesita permiso de Shizuku para optimizar sin Root.")
+                updateStatusBar()
+                render()
+            }
         }
     }
 
     private val binderListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread {
+        safeUi {
             updateStatusBar()
-            if (shell.status() == ShizukuStatus.READY) refreshAll() else render()
+            if (shell.status() == ShizukuStatus.READY) {
+                if (lastReport == null && !busy) refreshAll() else render()
+            } else {
+                render()
+            }
         }
     }
 
     private val deadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread {
+        safeUi {
             updateStatusBar()
             render()
         }
@@ -92,44 +108,140 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        shell = ShizukuShell(this)
-        engine = OptimizerEngine(this, shell)
+        try {
+            shell = ShizukuShell(this)
+            engine = OptimizerEngine(this, shell)
 
-        Shizuku.addRequestPermissionResultListener(permListener)
-        Shizuku.addBinderReceivedListenerSticky(binderListener)
-        Shizuku.addBinderDeadListener(deadListener)
+            val b = (Build.BRAND ?: "").lowercase()
+            selectedBrandGuide = when {
+                b.contains("samsung") -> "samsung"
+                b.contains("motorola") || b.contains("moto") -> "motorola"
+                b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") -> "xiaomi"
+                else -> "generic"
+            }
 
-        val b = Build.BRAND.lowercase()
-        selectedBrandGuide = when {
-            b.contains("samsung") -> "samsung"
-            b.contains("motorola") || b.contains("moto") -> "motorola"
-            b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") -> "xiaomi"
-            else -> "generic"
+            // CRITICAL: Build all views BEFORE registering sticky Shizuku listeners,
+            // because addBinderReceivedListenerSticky invokes binderListener synchronously
+            // on the current thread whenever Shizuku is already active!
+            buildRootUi()
+            uiReady = true
+            updateStatusBar()
+            render()
+
+            registerShizukuListenersSafely()
+
+            if (shell.status() == ShizukuStatus.READY && lastReport == null && !busy) {
+                refreshAll()
+            }
+        } catch (t: Throwable) {
+            showFatalFallback(t)
         }
+    }
 
-        buildRootUi()
-        updateStatusBar()
-        render()
-        if (shell.status() == ShizukuStatus.READY) {
-            refreshAll()
+    private fun registerShizukuListenersSafely() {
+        if (listenersRegistered) return
+        try {
+            Shizuku.addRequestPermissionResultListener(permListener)
+            Shizuku.addBinderReceivedListenerSticky(binderListener)
+            Shizuku.addBinderDeadListener(deadListener)
+            listenersRegistered = true
+        } catch (_: Throwable) {
         }
     }
 
     override fun onResume() {
         super.onResume()
-        updateStatusBar()
-        if (shell.status() == ShizukuStatus.READY && lastReport == null && !busy) {
-            refreshAll()
+        safeUi {
+            updateStatusBar()
+            if (shell.status() == ShizukuStatus.READY && lastReport == null && !busy) {
+                refreshAll()
+            } else {
+                render()
+            }
         }
     }
 
     override fun onDestroy() {
-        Shizuku.removeRequestPermissionResultListener(permListener)
-        Shizuku.removeBinderReceivedListener(binderListener)
-        Shizuku.removeBinderDeadListener(deadListener)
-        shell.unbind()
-        bg.shutdown()
+        uiReady = false
+        if (listenersRegistered) {
+            try {
+                Shizuku.removeRequestPermissionResultListener(permListener)
+            } catch (_: Throwable) {
+            }
+            try {
+                Shizuku.removeBinderReceivedListener(binderListener)
+            } catch (_: Throwable) {
+            }
+            try {
+                Shizuku.removeBinderDeadListener(deadListener)
+            } catch (_: Throwable) {
+            }
+            listenersRegistered = false
+        }
+        try {
+            if (::shell.isInitialized) shell.unbind()
+        } catch (_: Throwable) {
+        }
+        try {
+            bg.shutdownNow()
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
+    }
+
+    private fun isAlive(): Boolean = uiReady && !isFinishing && !isDestroyed
+
+    private fun safeUi(block: () -> Unit) {
+        runOnUiThread {
+            if (!isAlive()) return@runOnUiThread
+            try {
+                block()
+            } catch (t: Throwable) {
+                toast("Aviso: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun safeStartActivity(intent: Intent, fallbackMsg: String = "No se encontró una aplicación para abrir este enlace.") {
+        try {
+            startActivity(intent)
+        } catch (_: Throwable) {
+            toast(fallbackMsg)
+        }
+    }
+
+    private fun showFatalFallback(t: Throwable) {
+        try {
+            val detail = "${t.javaClass.name}: ${t.message}\n${t.stackTrace.take(12).joinToString("\n")}"
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(cBg)
+                setPadding(dp(18), dp(24), dp(18), dp(24))
+                fitsSystemWindows = true
+            }
+            box.addView(sectionTitle("DroidPulse — Diagnóstico de inicio", cAmber))
+            box.addView(bodyText("Se evitó un cierre inesperado en tu sistema. Copia este detalle para soporte:"))
+            box.addView(TextView(this).apply {
+                text = detail
+                setTextColor(cText)
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setPadding(0, dp(10), 0, dp(12))
+            })
+            box.addView(makeButton("Copiar detalle", cEmerald, cBg) {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("DroidPulse Error", detail))
+                    toast("Copiado al portapapeles.")
+                } catch (_: Throwable) {
+                }
+            })
+            setContentView(ScrollView(this).apply {
+                setBackgroundColor(cBg)
+                addView(box)
+            })
+        } catch (_: Throwable) {
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
@@ -171,17 +283,19 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        statusDot = View(this).apply {
+        val dot = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(6) }
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(cAmber) }
         }
-        statusText = TextView(this).apply {
+        val stText = TextView(this).apply {
             text = "Verificando Shizuku..."
             setTextColor(cMuted)
             textSize = 11f
         }
-        statusRow.addView(statusDot)
-        statusRow.addView(statusText)
+        statusDot = dot
+        statusText = stText
+        statusRow.addView(dot)
+        statusRow.addView(stText)
         titleCol.addView(statusRow)
         topBar.addView(titleCol)
 
@@ -202,23 +316,25 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(restoreBtn)
         root.addView(topBar)
 
-        loadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3))
         }
-        root.addView(loadingBar)
+        loadingBar = bar
+        root.addView(bar)
 
         // Scrollable Body
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
         }
-        contentContainer = LinearLayout(this).apply {
+        val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(20))
         }
-        scroll.addView(contentContainer)
+        contentContainer = container
+        scroll.addView(container)
         root.addView(scroll)
 
         // Bottom Navigation
@@ -272,27 +388,37 @@ class MainActivity : AppCompatActivity() {
             ShizukuStatus.NOT_RUNNING -> cAmber to "Abre Shizuku y actívalo por Depuración inalámbrica"
             ShizukuStatus.NOT_INSTALLED -> cRose to "Instala Shizuku para optimizar sin Root"
         }
-        (statusDot.background as? GradientDrawable)?.setColor(color)
-        statusText.text = label
+        (statusDot?.background as? GradientDrawable)?.setColor(color)
+        statusText?.text = label
     }
 
     private fun runTask(task: () -> Unit) {
         if (busy) return
         busy = true
-        loadingBar.visibility = View.VISIBLE
-        bg.execute {
-            try {
-                task()
-            } catch (e: Exception) {
-                runOnUiThread { toast("Error: ${e.message}") }
-            } finally {
-                runOnUiThread {
-                    busy = false
-                    loadingBar.visibility = View.GONE
-                    updateStatusBar()
-                    render()
+        loadingBar?.visibility = View.VISIBLE
+        try {
+            bg.execute {
+                try {
+                    task()
+                } catch (t: Throwable) {
+                    safeUi { toast("Error: ${t.message ?: t.javaClass.simpleName}") }
+                } finally {
+                    runOnUiThread {
+                        busy = false
+                        if (!isAlive()) return@runOnUiThread
+                        try {
+                            loadingBar?.visibility = View.GONE
+                            updateStatusBar()
+                            render()
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            busy = false
+            loadingBar?.visibility = View.GONE
+            toast("No se pudo iniciar tarea: ${t.message}")
         }
     }
 
@@ -457,7 +583,10 @@ class MainActivity : AppCompatActivity() {
             when (st) {
                 ShizukuStatus.NOT_INSTALLED -> {
                     btnRow.addView(makeButton("1. Descargar Shizuku", cEmerald, cBg) {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+                        safeStartActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")),
+                            "Busca 'Shizuku' en Google Play Store."
+                        )
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
                     })
@@ -469,8 +598,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 ShizukuStatus.NOT_RUNNING -> {
                     btnRow.addView(makeButton("1. Abrir Shizuku", cEmerald, cBg) {
-                        val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                        if (launch != null) startActivity(launch) else toast("No se pudo abrir Shizuku.")
+                        val launch = try {
+                            packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (launch != null) safeStartActivity(launch) else toast("Abre la app Shizuku desde tu pantalla de inicio.")
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
                     })
@@ -482,7 +615,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 else -> {
                     btnRow.addView(makeButton("Autorizar DroidPulse", cEmerald, cBg) {
-                        shell.requestPermission(REQ_SHIZUKU)
+                        val err = shell.requestPermission(REQ_SHIZUKU)
+                        if (err != null) {
+                            toast(err)
+                        } else if (shell.status() == ShizukuStatus.READY) {
+                            refreshAll()
+                        }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
                     })
@@ -503,74 +641,96 @@ class MainActivity : AppCompatActivity() {
     private fun openDevSettings() {
         try {
             startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-        } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_SETTINGS))
+        } catch (_: Throwable) {
+            safeStartActivity(
+                Intent(Settings.ACTION_SETTINGS),
+                "Abre Ajustes → Opciones de desarrollador manualmente."
+            )
         }
     }
 
     private fun render() {
-        contentContainer.removeAllViews()
-        val ready = shell.status() == ShizukuStatus.READY
+        val container = contentContainer ?: return
+        try {
+            container.removeAllViews()
+            val ready = shell.status() == ShizukuStatus.READY
 
-        if (!ready) {
-            contentContainer.addView(requireShizukuCard())
-            // Show real local device telemetry even before Shizuku is started.
-            val m = engine.readLocalMetrics()
-            contentContainer.addView(makeMetricsCard(Build.BRAND, Build.MODEL, Build.VERSION.RELEASE, m))
-            return
-        }
+            if (!ready) {
+                container.addView(requireShizukuCard())
+                val m = engine.readLocalMetrics()
+                container.addView(
+                    makeMetricsCard(
+                        Build.BRAND ?: "Android",
+                        Build.MODEL ?: "Dispositivo",
+                        Build.VERSION.RELEASE ?: "?",
+                        m
+                    )
+                )
+                return
+            }
 
-        if (xiaomiSecMissing) {
-            contentContainer.addView(makeCard(cAmber).apply {
-                addView(sectionTitle("Xiaomi / HyperOS: falta permiso de seguridad", cAmber))
-                addView(bodyText("Activa 'Opciones de desarrollador → Depuración USB (Ajustes de seguridad)' para usar Modo Juego Turbo y Red/DNS sin bloqueos."))
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, dp(8), 0, 0)
-                }
-                row.addView(makeButton("Abrir Ajustes dev", cAmber, cBg) { openDevSettings() }.apply {
-                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+            if (xiaomiSecMissing) {
+                container.addView(makeCard(cAmber).apply {
+                    addView(sectionTitle("Xiaomi / HyperOS: falta permiso de seguridad", cAmber))
+                    addView(bodyText("Activa 'Opciones de desarrollador → Depuración USB (Ajustes de seguridad)' para usar Modo Juego Turbo y Red/DNS sin bloqueos."))
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    row.addView(makeButton("Abrir Ajustes dev", cAmber, cBg) { openDevSettings() }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+                    })
+                    row.addView(makeButton("Reverificar", cDark, cText, cBorder) { refreshAll() }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                    })
+                    addView(row)
                 })
-                row.addView(makeButton("Reverificar", cDark, cText, cBorder) { refreshAll() }.apply {
-                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
-                })
-                addView(row)
+            }
+
+            when (activeTab) {
+                "radio" -> renderRadiography(container)
+                "cleaner" -> renderCleaner(container)
+                "turbo" -> renderTurbo(container)
+                "network" -> renderNetwork(container)
+                "security" -> renderSecurity(container)
+            }
+        } catch (t: Throwable) {
+            container.addView(makeCard(cRose).apply {
+                addView(sectionTitle("Error mostrando vista", cRose))
+                addView(bodyText("${t.javaClass.simpleName}: ${t.message}"))
             })
-        }
-
-        when (activeTab) {
-            "radio" -> renderRadiography()
-            "cleaner" -> renderCleaner()
-            "turbo" -> renderTurbo()
-            "network" -> renderNetwork()
-            "security" -> renderSecurity()
         }
     }
 
     private fun makeMetricsCard(brand: String, model: String, ver: String, m: LiveMetrics): LinearLayout {
         val ramPct = if (m.ramTotalMb > 0) (((m.ramTotalMb - m.ramAvailableMb) / m.ramTotalMb) * 100).roundToInt() else 0
         val stoPct = if (m.storageTotalGb > 0) (((m.storageTotalGb - m.storageFreeGb) / m.storageTotalGb) * 100).roundToInt() else 0
+        val freeRamGb = String.format(Locale.US, "%.2f", m.ramAvailableMb / 1024.0)
+        val totalRamGb = String.format(Locale.US, "%.1f", m.ramTotalMb / 1024.0)
         return makeCard().apply {
             addView(sectionTitle("$brand $model • Android $ver", cEmerald))
-            addView(metricRow("RAM libre", "${String.format("%.2f", m.ramAvailableMb / 1024.0)} GB de ${String.format("%.1f", m.ramTotalMb / 1024.0)} GB ($ramPct% en uso)"))
+            addView(metricRow("RAM libre", "$freeRamGb GB de $totalRamGb GB ($ramPct% en uso)"))
             addView(metricRow("Almacenamiento", "${m.storageFreeGb} GB libres de ${m.storageTotalGb} GB ($stoPct% en uso)"))
             addView(metricRow("Temperatura / Batería", "${m.temperatureC} °C • ${m.batteryLevel}%"))
         }
     }
 
-    private fun renderRadiography() {
+    private fun renderRadiography(container: LinearLayout) {
         val rep = lastReport
         if (rep == null) {
-            contentContainer.addView(makeCard().apply {
+            container.addView(makeCard().apply {
                 addView(bodyText("Pulsa Actualizar para leer los datos reales de tu equipo."))
-                addView(makeButton("Actualizar datos", cEmerald, cBg) { refreshAll() })
+                addView(makeButton("Actualizar datos", cEmerald, cBg) { refreshAll() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply {
+                        topMargin = dp(8)
+                    }
+                })
             })
             return
         }
 
-        contentContainer.addView(makeMetricsCard(rep.brand, rep.model, rep.androidVersion, rep.metrics))
+        container.addView(makeMetricsCard(rep.brand, rep.model, rep.androidVersion, rep.metrics))
 
-        // Actions
         val actions = makeCard().apply {
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             row.addView(makeButton("Liberar RAM", cEmerald, cBg) {
@@ -578,7 +738,7 @@ class MainActivity : AppCompatActivity() {
                 runTask {
                     val msg = engine.boostRam(targets)
                     lastReport = engine.generateRadiography()
-                    runOnUiThread { toast(msg) }
+                    safeUi { toast(msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
@@ -587,7 +747,7 @@ class MainActivity : AppCompatActivity() {
                 runTask {
                     val msg = engine.trimCaches()
                     lastReport = engine.generateRadiography()
-                    runOnUiThread { toast(msg) }
+                    safeUi { toast(msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
@@ -597,11 +757,10 @@ class MainActivity : AppCompatActivity() {
             })
             addView(row)
         }
-        contentContainer.addView(actions)
+        container.addView(actions)
 
-        // Games
         if (rep.games.isNotEmpty()) {
-            contentContainer.addView(makeCard().apply {
+            container.addView(makeCard().apply {
                 addView(sectionTitle("Juegos detectados (${rep.games.size})", cEmerald))
                 rep.games.forEach { g ->
                     addView(makeButton("${g.icon}  ${g.name} — Configurar Turbo", cDark, cText, cBorder) {
@@ -618,8 +777,7 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        // Top Processes
-        contentContainer.addView(makeCard().apply {
+        container.addView(makeCard().apply {
             addView(sectionTitle("Procesos activos en RAM (ps real)", cSky))
             if (rep.metrics.topProcesses.isEmpty()) {
                 addView(bodyText("No se pudieron leer procesos."))
@@ -632,13 +790,13 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun renderCleaner() {
-        val rep = lastReport ?: return renderRadiography()
+    private fun renderCleaner(container: LinearLayout) {
+        val rep = lastReport ?: return renderRadiography(container)
         val greens = rep.apps.filter { it.level == "green" }
         val yellows = rep.apps.filter { it.level == "yellow" || it.level == "orange" }
         val reds = rep.apps.filter { it.level == "red" }
 
-        contentContainer.addView(makeCard(cEmerald).apply {
+        container.addView(makeCard(cEmerald).apply {
             addView(sectionTitle("Basura segura (${greens.size})", cEmerald))
             addView(bodyText("Se crea respaldo automático antes de limpiar. Si te arrepientes, pulsa Restaurar arriba."))
             greens.forEach { app ->
@@ -652,7 +810,7 @@ class MainActivity : AppCompatActivity() {
                         val msg = engine.applyCleanup(chosen)
                         selectedYellow.clear()
                         lastReport = engine.generateRadiography()
-                        runOnUiThread { showInfo("Resultado de limpieza", msg) }
+                        safeUi { showInfo("Resultado de limpieza", msg) }
                     }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)).apply {
@@ -664,7 +822,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        contentContainer.addView(makeCard(cAmber).apply {
+        container.addView(makeCard(cAmber).apply {
             addView(sectionTitle("Opcionales — tú decides (${yellows.size})", cAmber))
             yellows.take(30).forEach { app ->
                 val cb = CheckBox(this@MainActivity).apply {
@@ -681,14 +839,14 @@ class MainActivity : AppCompatActivity() {
         })
 
         if (rep.disabledPackages.isNotEmpty()) {
-            contentContainer.addView(makeCard(cSky).apply {
+            container.addView(makeCard(cSky).apply {
                 addView(sectionTitle("Apps deshabilitadas (${rep.disabledPackages.size})", cSky))
                 rep.disabledPackages.forEach { pkg ->
                     addView(makeButton("Reactivar: $pkg", cDark, cEmerald, cEmerald) {
                         runTask {
                             val msg = engine.enableApp(pkg)
                             lastReport = engine.generateRadiography()
-                            runOnUiThread { toast(msg) }
+                            safeUi { toast(msg) }
                         }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
@@ -699,14 +857,13 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        // Old / unused apps (real timestamps from dumpsys usagestats)
-        contentContainer.addView(makeCard(cSky).apply {
+        container.addView(makeCard(cSky).apply {
             addView(sectionTitle("Apps viejas / sin usar (datos reales)", cSky))
             addView(bodyText("Lee las fechas reales de uso de Android (usagestats) para detectar apps que casi nunca abres."))
             addView(makeButton("Buscar apps viejas / sin usar", cDark, cSky, cSky) {
                 runTask {
                     lastUnused = engine.listUnusedApps(rep.userPackages)
-                    runOnUiThread { toast("Analizadas ${lastUnused.size} apps de usuario.") }
+                    safeUi { toast("Analizadas ${lastUnused.size} apps de usuario.") }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)).apply {
@@ -740,7 +897,7 @@ class MainActivity : AppCompatActivity() {
                         val msg = engine.uninstallRiskyApp(pkg)
                         lastUnused = lastUnused.filter { it.first != pkg }
                         lastReport = engine.generateRadiography()
-                        runOnUiThread { toast(msg) }
+                        safeUi { toast(msg) }
                     }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
@@ -751,17 +908,17 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        contentContainer.addView(makeCard(cRose).apply {
+        container.addView(makeCard(cRose).apply {
             addView(sectionTitle("Protegidas (${reds.size})", cRose))
             addView(bodyText("Bloqueadas desde código (SystemUI, teclado, launcher, Google Play, telefonía, Shizuku)."))
         })
     }
 
-    private fun renderTurbo() {
-        val rep = lastReport ?: return renderRadiography()
+    private fun renderTurbo(container: LinearLayout) {
+        val rep = lastReport ?: return renderRadiography(container)
 
         activeTurboBackup?.let { bkp ->
-            contentContainer.addView(makeCard(cEmerald).apply {
+            container.addView(makeCard(cEmerald).apply {
                 addView(sectionTitle("Modo Juego Turbo ACTIVO", cEmerald))
                 addView(bodyText("Respaldo guardado: ${bkp.id}"))
                 addView(makeButton("Volver a la normalidad", Color.WHITE, cBg) {
@@ -769,7 +926,7 @@ class MainActivity : AppCompatActivity() {
                         val msg = engine.deactivateGameTurbo(bkp)
                         activeTurboBackup = null
                         lastReport = engine.generateRadiography()
-                        runOnUiThread { toast(msg) }
+                        safeUi { toast(msg) }
                     }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply {
@@ -785,14 +942,9 @@ class MainActivity : AppCompatActivity() {
             gameOptions.add(pkg to pkg)
         }
 
-        contentContainer.addView(makeCard().apply {
+        container.addView(makeCard().apply {
             addView(sectionTitle("1. Elige tu juego", cEmerald))
-            val spinner = Spinner(this@MainActivity).apply {
-                adapter = ArrayAdapter(
-                    this@MainActivity,
-                    android.R.layout.simple_spinner_dropdown_item,
-                    gameOptions.map { it.first }
-                )
+            val spinner = makeDarkSpinner(gameOptions.map { it.first }).apply {
                 val idx = gameOptions.indexOfFirst { it.second == selectedGamePkg }.coerceAtLeast(0)
                 setSelection(idx)
             }
@@ -802,27 +954,22 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(12), 0, dp(4))
             })
             val scales = listOf(100 to "100% Nativa", 85 to "85% Balanceado", 75 to "75% Recomendado", 65 to "65% Máximo FPS")
-            val scaleSpinner = Spinner(this@MainActivity).apply {
-                adapter = ArrayAdapter(
-                    this@MainActivity,
-                    android.R.layout.simple_spinner_dropdown_item,
-                    scales.map { it.second }
-                )
+            val scaleSpinner = makeDarkSpinner(scales.map { it.second }).apply {
                 val sIdx = scales.indexOfFirst { it.first == selectedScalePct }
                 setSelection(if (sIdx >= 0) sIdx else 2)
             }
             addView(scaleSpinner)
 
             addView(makeButton("Activar Modo Juego Turbo", cEmerald, cBg) {
-                val chosenGame = gameOptions[spinner.selectedItemPosition].second
-                val chosenScale = scales[scaleSpinner.selectedItemPosition].first
+                val chosenGame = gameOptions.getOrNull(spinner.selectedItemPosition)?.second ?: ""
+                val chosenScale = scales.getOrNull(scaleSpinner.selectedItemPosition)?.first ?: 75
                 selectedGamePkg = chosenGame
                 selectedScalePct = chosenScale
                 val pauseApps = rep.apps.filter { !it.isSystem && it.level != "red" && it.pkg != chosenGame }.map { it.pkg }
                 runTask {
                     val (bkp, msg) = engine.activateGameTurbo(chosenGame, chosenScale, pauseApps)
                     activeTurboBackup = bkp
-                    runOnUiThread { showInfo("Modo Juego Turbo", msg) }
+                    safeUi { showInfo("Modo Juego Turbo", msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply {
@@ -832,17 +979,16 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun renderNetwork() {
+    private fun renderNetwork(container: LinearLayout) {
         val net = lastNet
-        contentContainer.addView(makeCard().apply {
+        container.addView(makeCard().apply {
             addView(sectionTitle("DNS Privado + Prioridad de Red", cSky))
             if (net != null) {
                 addView(bodyText("Estado actual: DNS=${if (net.privateDnsMode == "hostname") net.privateDnsHost else "automático"} • Ahorro datos fondo=${if (net.restrictBackground) "ON" else "OFF"}"))
             }
 
             val dnsList = listOf("cloudflare" to "Cloudflare (1.1.1.1)", "adguard" to "AdGuard Anti-Ads", "google" to "Google DNS", "auto" to "Automático (Operadora)")
-            val dnsSpinner = Spinner(this@MainActivity).apply {
-                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, dnsList.map { it.second })
+            val dnsSpinner = makeDarkSpinner(dnsList.map { it.second }).apply {
                 setSelection(dnsList.indexOfFirst { it.first == selectedDns }.coerceAtLeast(0))
             }
             addView(dnsSpinner)
@@ -865,11 +1011,11 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(8), 0, 0)
             }
             row.addView(makeButton("Aplicar Red", cEmerald, cBg) {
-                selectedDns = dnsList[dnsSpinner.selectedItemPosition].first
+                selectedDns = dnsList.getOrNull(dnsSpinner.selectedItemPosition)?.first ?: "cloudflare"
                 runTask {
                     val msg = engine.applyNetworkBoost(selectedDns, selectedGamePkg.ifBlank { null }, cbRestrict.isChecked, cbWifi.isChecked)
                     lastNet = engine.getNetworkStatus()
-                    runOnUiThread { toast(msg) }
+                    safeUi { toast(msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
@@ -878,7 +1024,7 @@ class MainActivity : AppCompatActivity() {
                 runTask {
                     val msg = engine.resetNetwork()
                     lastNet = engine.getNetworkStatus()
-                    runOnUiThread { toast(msg) }
+                    safeUi { toast(msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
@@ -886,19 +1032,17 @@ class MainActivity : AppCompatActivity() {
             addView(row)
         })
 
-        contentContainer.addView(makeCard().apply {
+        container.addView(makeCard().apply {
             addView(sectionTitle("Medidor real de Ping y Jitter", cSky))
             val hosts = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")
-            val hostSpinner = Spinner(this@MainActivity).apply {
-                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, hosts)
-            }
+            val hostSpinner = makeDarkSpinner(hosts)
             addView(hostSpinner)
             addView(makeButton("Medir Ping (6 paquetes reales)", cDark, cSky, cSky) {
-                val h = hosts[hostSpinner.selectedItemPosition]
+                val h = hosts.getOrNull(hostSpinner.selectedItemPosition) ?: "1.1.1.1"
                 runTask {
                     val res = engine.measurePing(h)
                     res.onSuccess { lastPing = it }
-                    res.onFailure { err -> runOnUiThread { toast(err.message ?: "Error en ping") } }
+                    res.onFailure { err -> safeUi { toast(err.message ?: "Error en ping") } }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply {
@@ -915,14 +1059,14 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun renderSecurity() {
-        contentContainer.addView(makeCard().apply {
+    private fun renderSecurity(container: LinearLayout) {
+        container.addView(makeCard().apply {
             addView(sectionTitle("Escáner de Permisos Peligrosos", cAmber))
             addView(bodyText("Analiza APKs instalados fuera de tiendas oficiales (incluye APK manual / null) con permisos de Accesibilidad, SMS, Overlay o instalar otras apps."))
             addView(makeButton("Escanear equipo ahora", cAmber, cBg) {
                 runTask {
                     lastFindings = engine.scanSecurity()
-                    runOnUiThread {
+                    safeUi {
                         toast(
                             if (lastFindings.isEmpty()) "Sin alertas detectadas."
                             else "Detectadas ${lastFindings.size} apps con permisos sensibles."
@@ -939,14 +1083,14 @@ class MainActivity : AppCompatActivity() {
         if (lastFindings.isNotEmpty()) {
             lastFindings.forEach { f ->
                 val color = if (f.riskLevel == "high") cRose else cAmber
-                contentContainer.addView(makeCard(color).apply {
+                container.addView(makeCard(color).apply {
                     addView(sectionTitle("${if (f.riskLevel == "high") "RIESGO ALTO" else "PRECAUCIÓN"} • ${f.pkg}", color))
                     addView(bodyText("${f.summary}\nPermisos: ${f.permissions.joinToString(", ")}"))
                     addView(makeButton("Desinstalar app", cRose, Color.WHITE) {
                         runTask {
                             val msg = engine.uninstallRiskyApp(f.pkg)
                             lastFindings = lastFindings.filter { it.pkg != f.pkg }
-                            runOnUiThread { toast(msg) }
+                            safeUi { toast(msg) }
                         }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
@@ -958,138 +1102,194 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun newDialogBuilder(): AlertDialog.Builder {
+        return try {
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        } catch (_: Throwable) {
+            AlertDialog.Builder(this)
+        }
+    }
+
     private fun showRestoreDialog() {
+        if (!isAlive()) return
         val backups = engine.listBackups()
         if (backups.isEmpty()) {
             toast("Aún no hay respaldos guardados.")
             return
         }
         val labels = backups.map { "${it.label} (${it.modifiedPackages.size} apps)" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Me arrepentí — Elegir respaldo")
-            .setItems(labels) { _, which ->
-                val chosen = backups[which]
-                runTask {
-                    val msg = engine.restoreBackup(chosen.id)
-                    activeTurboBackup = null
-                    lastReport = engine.generateRadiography()
-                    runOnUiThread { showInfo("Restauración", msg) }
+        try {
+            newDialogBuilder()
+                .setTitle("Me arrepentí — Elegir respaldo")
+                .setItems(labels) { _, which ->
+                    val chosen = backups.getOrNull(which) ?: return@setItems
+                    runTask {
+                        val msg = engine.restoreBackup(chosen.id)
+                        activeTurboBackup = null
+                        lastReport = engine.generateRadiography()
+                        safeUi { showInfo("Restauración", msg) }
+                    }
                 }
-            }
-            .setNegativeButton("Cancelar", null)
-            .show()
+                .setNegativeButton("Cancelar", null)
+                .show()
+        } catch (t: Throwable) {
+            toast("No se pudo abrir restaurador: ${t.message}")
+        }
     }
 
     private fun showGuideDialog() {
-        val scroll = ScrollView(this)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(cBg)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
-        lateinit var dialog: AlertDialog
-
-        fun rebuildGuide() {
-            box.removeAllViews()
-            val (brandTitle, steps, tip) = brandGuideSteps(selectedBrandGuide)
-
-            box.addView(sectionTitle("Cómo activar DroidPulse (sin Root ni PC)", cEmerald))
-            box.addView(bodyText(
-                "DroidPulse Android tiene las mismas funciones reales que la versión de Windows. " +
-                    "Solo necesita activarse una vez mediante Shizuku y la Depuración inalámbrica de Android."
-            ))
-
-            box.addView(TextView(this).apply {
-                text = "1. Elige la marca de tu celular"
-                setTextColor(cSky)
-                textSize = 12.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(12), 0, dp(2))
-            })
-            box.addView(buildBrandSelector { rebuildGuide() })
-
-            box.addView(makeCard(cEmerald).apply {
-                addView(sectionTitle(brandTitle, cEmerald))
-                steps.forEach { s ->
-                    addView(TextView(this@MainActivity).apply {
-                        text = s
-                        setTextColor(cText)
-                        textSize = 12f
-                        setPadding(0, dp(3), 0, dp(3))
-                    })
-                }
-                addView(TextView(this@MainActivity).apply {
-                    text = tip
-                    setTextColor(cAmber)
-                    textSize = 11.5f
-                    setPadding(0, dp(6), 0, 0)
-                })
-            })
-
-            box.addView(makeCard(cSky).apply {
-                addView(sectionTitle("2. Qué hace cada pestaña", cSky))
-                val items = listOf(
-                    "Inicio" to "Lee RAM, almacenamiento, temperatura y procesos reales en vivo. Incluye botón 'Liberar RAM'.",
-                    "Semáforo" to "Verde: basura segura. Amarillo: apps opcionales que tú marcas. Rojo: sistema vital bloqueado para no dañar tu teléfono.",
-                    "Turbo" to "Baja temporalmente la resolución (ej. 75%), pausa apps pesadas y pre-compila tu juego. Se restaura en 1 clic.",
-                    "Red" to "Activa DNS privado (Cloudflare / AdGuard / Google), restringe datos de fondo en redes medidas y mide tu Ping y Jitter reales.",
-                    "Seguridad" to "Escanea APKs instalados fuera de tiendas oficiales (incluye APK manual) con permisos peligrosos.",
-                    "Restaurar" to "Botón rojo arriba a la derecha. Recupera apps limpiadas y pantalla usando el respaldo guardado en tu teléfono.",
-                )
-                items.forEach { (title, desc) ->
-                    addView(TextView(this@MainActivity).apply {
-                        text = "• $title: $desc"
-                        setTextColor(cText)
-                        textSize = 11.5f
-                        setPadding(0, dp(3), 0, dp(3))
-                    })
-                }
-            })
-
-            box.addView(makeCard(cBorder).apply {
-                addView(sectionTitle("3. Dudas frecuentes", cAmber))
-                addView(bodyText(
-                    "• ¿Necesito Root? NO. Todo funciona sin Root y sin perder garantía.\n" +
-                        "• ¿Necesito PC? NO en Android 11+ (se activa con Depuración inalámbrica).\n" +
-                        "• ¿Qué pasa si reinicio el celular? Solo abre Shizuku y vuelve a pulsar 'Iniciar'.\n" +
-                        "• ¿Dónde se guardan los respaldos? En el almacenamiento interno de DroidPulse (si desinstalas la app, se borran)."
-                ))
-            })
-
-            val actions = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(4), 0, dp(8))
+        if (!isAlive()) return
+        try {
+            val scroll = ScrollView(this)
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(cBg)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
             }
-            actions.addView(makeButton("Opciones dev", cDark, cText, cBorder) { openDevSettings() }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) }
-            })
-            actions.addView(makeButton("Descargar Shizuku", cDark, cSky, cSky) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
-            })
-            box.addView(actions)
+            var dialogRef: AlertDialog? = null
 
-            box.addView(makeButton("Entendido", cEmerald, cBg) { dialog.dismiss() }.apply {
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
-            })
+            fun rebuildGuide() {
+                box.removeAllViews()
+                val (brandTitle, steps, tip) = brandGuideSteps(selectedBrandGuide)
+
+                box.addView(sectionTitle("Cómo activar DroidPulse (sin Root ni PC)", cEmerald))
+                box.addView(bodyText(
+                    "DroidPulse Android tiene las mismas funciones reales que la versión de Windows. " +
+                        "Solo necesita activarse una vez mediante Shizuku y la Depuración inalámbrica de Android."
+                ))
+
+                box.addView(TextView(this).apply {
+                    text = "1. Elige la marca de tu celular"
+                    setTextColor(cSky)
+                    textSize = 12.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(0, dp(12), 0, dp(2))
+                })
+                box.addView(buildBrandSelector { rebuildGuide() })
+
+                box.addView(makeCard(cEmerald).apply {
+                    addView(sectionTitle(brandTitle, cEmerald))
+                    steps.forEach { s ->
+                        addView(TextView(this@MainActivity).apply {
+                            text = s
+                            setTextColor(cText)
+                            textSize = 12f
+                            setPadding(0, dp(3), 0, dp(3))
+                        })
+                    }
+                    addView(TextView(this@MainActivity).apply {
+                        text = tip
+                        setTextColor(cAmber)
+                        textSize = 11.5f
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                })
+
+                box.addView(makeCard(cSky).apply {
+                    addView(sectionTitle("2. Qué hace cada pestaña", cSky))
+                    val items = listOf(
+                        "Inicio" to "Lee RAM, almacenamiento, temperatura y procesos reales en vivo. Incluye 'Liberar RAM' y 'Limpiar caché'.",
+                        "Semáforo" to "Verde: basura segura. Amarillo: apps opcionales que tú marcas. Abajo: busca apps viejas que casi no abres. Rojo: sistema vital bloqueado.",
+                        "Turbo" to "Baja temporalmente la resolución (ej. 75%), bloquea procesos de fondo dando prioridad exclusiva al juego y se restaura en 1 clic.",
+                        "Red" to "Activa DNS privado (Cloudflare / AdGuard / Google), restringe datos de fondo en redes medidas y mide tu Ping y Jitter reales.",
+                        "Seguridad" to "Escanea APKs instalados fuera de tiendas oficiales (incluye APK manual) con permisos peligrosos.",
+                        "Restaurar" to "Botón rojo arriba a la derecha. Recupera apps limpiadas y pantalla usando el respaldo guardado en tu teléfono.",
+                    )
+                    items.forEach { (title, desc) ->
+                        addView(TextView(this@MainActivity).apply {
+                            text = "• $title: $desc"
+                            setTextColor(cText)
+                            textSize = 11.5f
+                            setPadding(0, dp(3), 0, dp(3))
+                        })
+                    }
+                })
+
+                box.addView(makeCard(cBorder).apply {
+                    addView(sectionTitle("3. Dudas frecuentes", cAmber))
+                    addView(bodyText(
+                        "• ¿Necesito Root? NO. Todo funciona sin Root y sin perder garantía.\n" +
+                            "• ¿Necesito PC? NO en Android 11+ (se activa con Depuración inalámbrica).\n" +
+                            "• ¿Qué pasa si reinicio el celular? Solo abre Shizuku y vuelve a pulsar 'Iniciar'.\n" +
+                            "• ¿Dónde se guardan los respaldos? En el almacenamiento interno de DroidPulse (si desinstalas la app, se borran)."
+                    ))
+                })
+
+                val actions = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(4), 0, dp(8))
+                }
+                actions.addView(makeButton("Opciones dev", cDark, cText, cBorder) { openDevSettings() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) }
+                })
+                actions.addView(makeButton("Descargar Shizuku", cDark, cSky, cSky) {
+                    safeStartActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")),
+                        "Busca 'Shizuku' en Google Play Store."
+                    )
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+                })
+                box.addView(actions)
+
+                box.addView(makeButton("Entendido", cEmerald, cBg) { dialogRef?.dismiss() }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
+                })
+            }
+
+            scroll.addView(box)
+            val dlg = newDialogBuilder()
+                .setTitle("Guía — DroidPulse Android")
+                .setView(scroll)
+                .create()
+            dialogRef = dlg
+            rebuildGuide()
+            dlg.show()
+        } catch (t: Throwable) {
+            toast("Error abriendo guía: ${t.message}")
         }
-
-        scroll.addView(box)
-        dialog = AlertDialog.Builder(this)
-            .setTitle("Guía — DroidPulse Android")
-            .setView(scroll)
-            .create()
-        rebuildGuide()
-        dialog.show()
     }
 
     private fun showInfo(title: String, msg: String) {
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(msg)
-            .setPositiveButton("OK", null)
-            .show()
+        if (!isAlive()) return
+        try {
+            newDialogBuilder()
+                .setTitle(title)
+                .setMessage(msg)
+                .setPositiveButton("OK", null)
+                .show()
+        } catch (_: Throwable) {
+            toast(msg)
+        }
+    }
+
+    private fun makeDarkSpinner(items: List<String>): Spinner {
+        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getView(position, convertView, parent) as? TextView) ?: TextView(this@MainActivity)
+                tv.setTextColor(cText)
+                tv.textSize = 12.5f
+                tv.setPadding(dp(10), dp(10), dp(10), dp(10))
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getDropDownView(position, convertView, parent) as? TextView) ?: TextView(this@MainActivity)
+                tv.setTextColor(cText)
+                tv.setBackgroundColor(cSurface)
+                tv.textSize = 13f
+                tv.setPadding(dp(14), dp(12), dp(14), dp(12))
+                return tv
+            }
+        }
+        return Spinner(this).apply {
+            this.adapter = adapter
+            background = boxBg(cDark, cBorder, 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
     }
 
     private fun makeCard(borderColor: Int = cBorder): LinearLayout {
@@ -1126,18 +1326,24 @@ class MainActivity : AppCompatActivity() {
     private fun metricRow(label: String, value: String): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(5), 0, dp(5))
             addView(TextView(this@MainActivity).apply {
                 text = label
                 setTextColor(cText)
                 textSize = 12.5f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(10) }
             })
             addView(TextView(this@MainActivity).apply {
                 text = value
+                gravity = Gravity.END
                 setTextColor(cEmerald)
                 textSize = 12f
                 typeface = Typeface.MONOSPACE
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
         }
     }
@@ -1156,11 +1362,21 @@ class MainActivity : AppCompatActivity() {
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             background = boxBg(bgColor, strokeColor, 8)
-            setOnClickListener { onClick() }
+            setOnClickListener {
+                try {
+                    onClick()
+                } catch (t: Throwable) {
+                    toast("Error: ${t.message}")
+                }
+            }
         }
     }
 
     private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        if (!isAlive()) return
+        try {
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        } catch (_: Throwable) {
+        }
     }
 }

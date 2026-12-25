@@ -27,9 +27,9 @@ jobs:
         with:
           gradle-version: 8.10.2
 
-      - name: Build Android APK (Release)
+      - name: Run unit tests & build Android APK (Release)
         working-directory: android
-        run: gradle assembleRelease --no-daemon
+        run: gradle testReleaseUnitTest assembleRelease --no-daemon
 
       - name: Package APK
         run: cp android/app/build/outputs/apk/release/app-release.apk DroidPulse-Android.apk

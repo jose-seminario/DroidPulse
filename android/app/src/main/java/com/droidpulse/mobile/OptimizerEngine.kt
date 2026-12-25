@@ -119,22 +119,63 @@ class OptimizerEngine(
     private val backupsDir: File
         get() = File(context.filesDir, "backups").apply { mkdirs() }
 
-    /** Real local device telemetry available even BEFORE Shizuku is started. */
+    /**
+     * Real local device telemetry available even BEFORE Shizuku is started.
+     * Every subsystem is isolated in try/catch so OEM framework quirks
+     * (Xiaomi MIUI/HyperOS broadcast hooks, custom ROMs) can NEVER crash startup.
+     */
     fun readLocalMetrics(): LiveMetrics {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(mi)
-        val ramTotalMb = (mi.totalMem / 1_048_576.0).roundToInt().toDouble()
-        val ramAvailMb = (mi.availMem / 1_048_576.0).roundToInt().toDouble()
+        var ramTotalMb = 0.0
+        var ramAvailMb = 0.0
+        try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                ramTotalMb = (mi.totalMem / 1_048_576.0).roundToInt().toDouble()
+                ramAvailMb = (mi.availMem / 1_048_576.0).roundToInt().toDouble()
+            }
+        } catch (_: Throwable) {
+        }
 
-        val stat = StatFs(Environment.getDataDirectory().path)
-        val storageTotalGb = (((stat.totalBytes / 1_073_741_824.0) * 10.0).roundToInt()) / 10.0
-        val storageFreeGb = (((stat.availableBytes / 1_073_741_824.0) * 10.0).roundToInt()) / 10.0
+        var storageTotalGb = 0.0
+        var storageFreeGb = 0.0
+        try {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            storageTotalGb = (((stat.totalBytes / 1_073_741_824.0) * 10.0).roundToInt()) / 10.0
+            storageFreeGb = (((stat.availableBytes / 1_073_741_824.0) * 10.0).roundToInt()) / 10.0
+        } catch (_: Throwable) {
+        }
 
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) ?: 0
-        val tempRaw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-        val tempC = (((tempRaw / 10.0) * 10.0).roundToInt()) / 10.0
+        var level = 0
+        var tempC = 0.0
+        try {
+            val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            val intent = if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(null, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(null, filter)
+            }
+            if (intent != null) {
+                val rawLevel = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                if (rawLevel >= 0) {
+                    level = ((rawLevel * 100f) / scale).roundToInt().coerceIn(0, 100)
+                }
+                val tempRaw = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                if (tempRaw > 0) {
+                    tempC = (((tempRaw / 10.0) * 10.0).roundToInt()) / 10.0
+                }
+            }
+        } catch (_: Throwable) {
+            try {
+                val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                val cap = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 0
+                if (cap in 0..100) level = cap
+            } catch (_: Throwable) {
+            }
+        }
 
         return LiveMetrics(
             ramTotalMb = ramTotalMb,
@@ -148,37 +189,45 @@ class OptimizerEngine(
     }
 
     fun loadDatabase(): BloatDb {
-        val raw = context.assets.open("bloatware_db.json").bufferedReader().use { it.readText() }
-        val json = JSONObject(raw)
-        val version = json.optString("version", "1.0.0")
-        val rulesArr = json.optJSONArray("rules") ?: JSONArray()
-        val rules = mutableListOf<BloatRule>()
-        for (i in 0 until rulesArr.length()) {
-            val r = rulesArr.getJSONObject(i)
-            rules.add(
-                BloatRule(
-                    pkg = r.getString("package"),
-                    label = r.getString("label"),
-                    level = r.getString("level"),
-                    description = r.getString("description"),
-                    estRamMb = r.optInt("est_ram_mb", 0),
-                    estStorageMb = r.optInt("est_storage_mb", 0),
+        return try {
+            val raw = context.assets.open("bloatware_db.json").bufferedReader().use { it.readText() }
+            val json = JSONObject(raw)
+            val version = json.optString("version", "1.1.2")
+            val rulesArr = json.optJSONArray("rules") ?: JSONArray()
+            val rules = mutableListOf<BloatRule>()
+            for (i in 0 until rulesArr.length()) {
+                val r = rulesArr.optJSONObject(i) ?: continue
+                val pkg = r.optString("package", "")
+                if (pkg.isBlank()) continue
+                rules.add(
+                    BloatRule(
+                        pkg = pkg,
+                        label = r.optString("label", pkg),
+                        level = r.optString("level", "yellow"),
+                        description = r.optString("description", ""),
+                        estRamMb = r.optInt("est_ram_mb", 0),
+                        estStorageMb = r.optInt("est_storage_mb", 0),
+                    )
                 )
-            )
-        }
-        val gamesArr = json.optJSONArray("games") ?: JSONArray()
-        val games = mutableListOf<KnownGame>()
-        for (i in 0 until gamesArr.length()) {
-            val g = gamesArr.getJSONObject(i)
-            games.add(
-                KnownGame(
-                    pkg = g.getString("package"),
-                    name = g.getString("name"),
-                    icon = g.optString("icon", "🎮"),
+            }
+            val gamesArr = json.optJSONArray("games") ?: JSONArray()
+            val games = mutableListOf<KnownGame>()
+            for (i in 0 until gamesArr.length()) {
+                val g = gamesArr.optJSONObject(i) ?: continue
+                val pkg = g.optString("package", "")
+                if (pkg.isBlank()) continue
+                games.add(
+                    KnownGame(
+                        pkg = pkg,
+                        name = g.optString("name", pkg),
+                        icon = g.optString("icon", "🎮"),
+                    )
                 )
-            )
+            }
+            BloatDb(version, rules, games)
+        } catch (_: Throwable) {
+            BloatDb("1.1.2", emptyList(), emptyList())
         }
-        return BloatDb(version, rules, games)
     }
 
     fun getDynamicProtected(): Set<String> {
@@ -220,8 +269,8 @@ class OptimizerEngine(
     }
 
     fun isXiaomiDevice(): Boolean {
-        val b = Build.BRAND.lowercase()
-        val m = Build.MANUFACTURER.lowercase()
+        val b = (Build.BRAND ?: "").lowercase()
+        val m = (Build.MANUFACTURER ?: "").lowercase()
         return b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") ||
             m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
     }
@@ -248,15 +297,23 @@ class OptimizerEngine(
         val metrics = local.copy(topProcesses = topProcesses)
 
         val sysSet = shell.exec("pm", "list", "packages", "-s").stdout.lines()
-            .mapNotNull { it.removePrefix("package:").trim().takeIf { p -> p.isNotEmpty() && it.startsWith("package:") } }
+            .mapNotNull { line ->
+                if (line.startsWith("package:")) line.removePrefix("package:").trim().takeIf { it.isNotEmpty() } else null
+            }
             .toSet()
 
         val enabledSet = shell.exec("pm", "list", "packages", "-e").stdout.lines()
-            .mapNotNull { it.removePrefix("package:").trim().takeIf { p -> p.isNotEmpty() && it.startsWith("package:") } }
+            .mapNotNull { line ->
+                if (line.startsWith("package:")) line.removePrefix("package:").trim().takeIf { it.isNotEmpty() } else null
+            }
             .toSet()
 
         val disabledList = shell.exec("pm", "list", "packages", "-d").stdout.lines()
-            .mapNotNull { it.removePrefix("package:").trim().takeIf { p -> Safety.isValidPackageName(p) && it.startsWith("package:") } }
+            .mapNotNull { line ->
+                if (line.startsWith("package:")) {
+                    line.removePrefix("package:").trim().takeIf { Safety.isValidPackageName(it) }
+                } else null
+            }
             .sorted()
 
         val ruleMap = db.rules.associateBy { it.pkg }
@@ -309,10 +366,11 @@ class OptimizerEngine(
         val order = mapOf("green" to 0, "yellow" to 1, "orange" to 2, "red" to 3)
         apps.sortWith(compareBy<ClassifiedApp> { order[it.level] ?: 9 }.thenByDescending { it.liveRamMb })
 
+        val brandClean = (Build.BRAND ?: "Android").replaceFirstChar { it.uppercase() }
         return Radiography(
-            brand = Build.BRAND.replaceFirstChar { it.uppercase() },
-            model = Build.MODEL,
-            androidVersion = Build.VERSION.RELEASE,
+            brand = brandClean,
+            model = Build.MODEL ?: "Dispositivo",
+            androidVersion = Build.VERSION.RELEASE ?: "?",
             metrics = metrics,
             apps = apps,
             games = games,
@@ -342,47 +400,54 @@ class OptimizerEngine(
             prevAnimTransition = if (restoreDisplay) shell.exec("settings", "get", "global", "transition_animation_scale").stdout.ifBlank { "1.0" } else "1.0",
             prevAnimAnimator = if (restoreDisplay) shell.exec("settings", "get", "global", "animator_duration_scale").stdout.ifBlank { "1.0" } else "1.0",
         )
-        val obj = JSONObject().apply {
-            put("id", snap.id)
-            put("label", snap.label)
-            put("createdAt", snap.createdAt)
-            put("modifiedPackages", JSONArray(snap.modifiedPackages))
-            put("restoreDisplay", snap.restoreDisplay)
-            put("prevWmSize", snap.prevWmSize)
-            put("prevWmDensity", snap.prevWmDensity)
-            put("prevAnimWindow", snap.prevAnimWindow)
-            put("prevAnimTransition", snap.prevAnimTransition)
-            put("prevAnimAnimator", snap.prevAnimAnimator)
+        try {
+            val obj = JSONObject().apply {
+                put("id", snap.id)
+                put("label", snap.label)
+                put("createdAt", snap.createdAt)
+                put("modifiedPackages", JSONArray(snap.modifiedPackages))
+                put("restoreDisplay", snap.restoreDisplay)
+                put("prevWmSize", snap.prevWmSize)
+                put("prevWmDensity", snap.prevWmDensity)
+                put("prevAnimWindow", snap.prevAnimWindow)
+                put("prevAnimTransition", snap.prevAnimTransition)
+                put("prevAnimAnimator", snap.prevAnimAnimator)
+            }
+            File(backupsDir, "$id.json").writeText(obj.toString(2))
+        } catch (_: Throwable) {
         }
-        File(backupsDir, "$id.json").writeText(obj.toString(2))
         return snap
     }
 
     fun listBackups(): List<BackupSnapshot> {
-        return backupsDir.listFiles { f -> f.extension == "json" }
-            ?.mapNotNull { file ->
-                try {
-                    val obj = JSONObject(file.readText())
-                    val arr = obj.optJSONArray("modifiedPackages") ?: JSONArray()
-                    val pkgs = (0 until arr.length()).map { arr.getString(it) }
-                    BackupSnapshot(
-                        id = obj.getString("id"),
-                        label = obj.optString("label", "Respaldo"),
-                        createdAt = obj.optString("createdAt", "0"),
-                        modifiedPackages = pkgs,
-                        restoreDisplay = obj.optBoolean("restoreDisplay", false),
-                        prevWmSize = obj.optString("prevWmSize", ""),
-                        prevWmDensity = obj.optString("prevWmDensity", ""),
-                        prevAnimWindow = obj.optString("prevAnimWindow", "1.0"),
-                        prevAnimTransition = obj.optString("prevAnimTransition", "1.0"),
-                        prevAnimAnimator = obj.optString("prevAnimAnimator", "1.0"),
-                    )
-                } catch (_: Exception) {
-                    null
+        return try {
+            backupsDir.listFiles { f -> f.extension == "json" }
+                ?.mapNotNull { file ->
+                    try {
+                        val obj = JSONObject(file.readText())
+                        val arr = obj.optJSONArray("modifiedPackages") ?: JSONArray()
+                        val pkgs = (0 until arr.length()).map { arr.getString(it) }
+                        BackupSnapshot(
+                            id = obj.getString("id"),
+                            label = obj.optString("label", "Respaldo"),
+                            createdAt = obj.optString("createdAt", "0"),
+                            modifiedPackages = pkgs,
+                            restoreDisplay = obj.optBoolean("restoreDisplay", false),
+                            prevWmSize = obj.optString("prevWmSize", ""),
+                            prevWmDensity = obj.optString("prevWmDensity", ""),
+                            prevAnimWindow = obj.optString("prevAnimWindow", "1.0"),
+                            prevAnimTransition = obj.optString("prevAnimTransition", "1.0"),
+                            prevAnimAnimator = obj.optString("prevAnimAnimator", "1.0"),
+                        )
+                    } catch (_: Throwable) {
+                        null
+                    }
                 }
-            }
-            ?.sortedByDescending { it.id }
-            ?: emptyList()
+                ?.sortedByDescending { it.id }
+                ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     fun restoreBackup(backupId: String): String {
@@ -396,7 +461,7 @@ class OptimizerEngine(
         val failed = mutableListOf<String>()
 
         for (i in 0 until arr.length()) {
-            val pkg = arr.getString(i)
+            val pkg = arr.optString(i, "")
             if (!Safety.isValidPackageName(pkg)) continue
             var ok = false
             val ins = shell.exec("cmd", "package", "install-existing", pkg)
@@ -445,7 +510,9 @@ class OptimizerEngine(
 
         createBackup("Respaldo automático antes de limpieza", safe, false)
         val thirdParty = shell.exec("pm", "list", "packages", "-3").stdout.lines()
-            .mapNotNull { it.removePrefix("package:").trim().takeIf { p -> p.isNotEmpty() && it.startsWith("package:") } }
+            .mapNotNull { line ->
+                if (line.startsWith("package:")) line.removePrefix("package:").trim().takeIf { it.isNotEmpty() } else null
+            }
             .toSet()
 
         val removed = mutableListOf<String>()
@@ -504,33 +571,15 @@ class OptimizerEngine(
         return "RAM liberada: +$gained MB disponibles ($stopped apps detenidas)."
     }
 
-    private fun parseSizePair(raw: String, preferOverride: Boolean): Pair<Int, Int>? {
-        val tag = if (preferOverride) "Override size" else "Physical size"
-        val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains("x") && it.contains(":") } else null
-        val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
-        val dim = line.substringAfter(':').trim().split('x')
-        if (dim.size != 2) return null
-        val w = dim[0].trim().toIntOrNull() ?: return null
-        val h = dim[1].trim().toIntOrNull() ?: return null
-        return w to h
-    }
-
-    private fun parseDensity(raw: String, preferOverride: Boolean): Int? {
-        val tag = if (preferOverride) "Override density" else "Physical density"
-        val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains(":") } else null
-        val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
-        return line.substringAfter(':').trim().toIntOrNull()
-    }
-
     private fun parseAnim(raw: String): String {
         val t = raw.trim()
         return if (t.toFloatOrNull() != null) t else "1.0"
     }
 
     private fun restoreDisplay(sizeRaw: String, densRaw: String, aw: String, at: String, aa: String) {
-        val ovSize = parseSizePair(sizeRaw, true)
+        val ovSize = parseSizePairStatic(sizeRaw, true)
         if (ovSize != null) shell.exec("wm", "size", "${ovSize.first}x${ovSize.second}") else shell.exec("wm", "size", "reset")
-        val ovDens = parseDensity(densRaw, true)
+        val ovDens = parseDensityStatic(densRaw, true)
         if (ovDens != null) shell.exec("wm", "density", ovDens.toString()) else shell.exec("wm", "density", "reset")
         shell.exec("settings", "put", "global", "window_animation_scale", parseAnim(aw))
         shell.exec("settings", "put", "global", "transition_animation_scale", parseAnim(at))
@@ -551,10 +600,15 @@ class OptimizerEngine(
 
     /**
      * Reads real last-used timestamps from Android's `dumpsys usagestats`.
-     * Never invents dates; returns empty string when Android has no usage record.
+     * Filters inside the shell first so multi-MB usagestats dumps never overflow Binder.
      */
     fun listUnusedApps(userPackages: List<String>): List<Pair<String, String>> {
-        val out = shell.exec("dumpsys", "usagestats").stdout
+        val filtered = shell.execShell("dumpsys usagestats | grep -E 'package=.*lastTimeUsed='")
+        val out = if (filtered.stdout.isNotBlank()) {
+            filtered.stdout
+        } else {
+            shell.exec("dumpsys", "usagestats").stdout
+        }
         val lastUsedMap = mutableMapOf<String, Long>()
         val pkgRegex = Regex("""package=([a-zA-Z0-9._-]+)""")
         val timeRegex = Regex("""lastTimeUsed=(\d+)""")
@@ -599,8 +653,8 @@ class OptimizerEngine(
         if (clamped < 100) {
             val sizeOut = shell.exec("wm", "size").stdout
             val densOut = shell.exec("wm", "density").stdout
-            val size = parseSizePair(sizeOut, false)
-            val dens = parseDensity(densOut, false)
+            val size = parseSizePairStatic(sizeOut, false)
+            val dens = parseDensityStatic(densOut, false)
             if (size != null && dens != null) {
                 val nw = ((size.first * clamped) / 100) and 1.inv()
                 val nh = ((size.second * clamped) / 100) and 1.inv()
@@ -636,7 +690,6 @@ class OptimizerEngine(
         shell.exec("pm", "trim-caches", "999G")
 
         val compiled = if (gamePkg.isNotBlank() && Safety.isValidPackageName(gamePkg)) {
-            // Give exclusive priority to the selected game
             shell.exec("cmd", "appops", "set", gamePkg, "RUN_IN_BACKGROUND", "allow")
             shell.exec("cmd", "appops", "set", gamePkg, "RUN_ANY_IN_BACKGROUND", "allow")
             shell.exec("am", "set-standby-bucket", gamePkg, "active")
@@ -670,7 +723,6 @@ class OptimizerEngine(
                 shell.exec("am", "set-standby-bucket", pkg, "active")
             }
         }
-        // Clean up game Doze whitelist if backup label recorded a game package
         val match = Regex("""\(([^)]+)\)""").find(backup.label)
         val gamePkg = match?.groupValues?.getOrNull(1)
         if (!gamePkg.isNullOrBlank() && Safety.isValidPackageName(gamePkg)) {
@@ -852,5 +904,25 @@ class OptimizerEngine(
 
     private fun prettyName(pkg: String): String {
         return pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+    }
+
+    companion object {
+        fun parseSizePairStatic(raw: String, preferOverride: Boolean): Pair<Int, Int>? {
+            val tag = if (preferOverride) "Override size" else "Physical size"
+            val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains("x") && it.contains(":") } else null
+            val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
+            val dim = line.substringAfter(':').trim().split('x')
+            if (dim.size != 2) return null
+            val w = dim[0].trim().toIntOrNull() ?: return null
+            val h = dim[1].trim().toIntOrNull() ?: return null
+            return w to h
+        }
+
+        fun parseDensityStatic(raw: String, preferOverride: Boolean): Int? {
+            val tag = if (preferOverride) "Override density" else "Physical density"
+            val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains(":") } else null
+            val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
+            return line.substringAfter(':').trim().toIntOrNull()
+        }
     }
 }
