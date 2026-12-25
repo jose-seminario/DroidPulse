@@ -331,6 +331,11 @@ pub fn restore_backup(app: &AppHandle, serial: &str, backup_id: &str) -> Result<
             serial,
             &["cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow"],
         );
+        let _ = run_shell_args(
+            app,
+            serial,
+            &["cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow"],
+        );
         let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", pkg, "active"]);
         if ok_any {
             restored_count += 1;
@@ -698,6 +703,87 @@ fn parse_override_density(raw: &str) -> Option<u32> {
     None
 }
 
+fn downscale_factors(pct: u32) -> (&'static str, &'static str) {
+    if pct >= 90 {
+        ("0.9", "0.9")
+    } else if pct >= 80 {
+        ("0.85", "0.8")
+    } else if pct >= 72 {
+        ("0.75", "0.7")
+    } else if pct >= 68 {
+        ("0.7", "0.7")
+    } else {
+        ("0.65", "0.6")
+    }
+}
+
+fn align_resolution_safe(w: u32, h: u32, pct: u32) -> (u32, u32) {
+    let nw = (((w * pct) / 100) & !7).max(320);
+    let nh = (((h * pct) / 100) & !7).max(320);
+    (nw, nh)
+}
+
+fn try_per_game_downscale(app: &AppHandle, serial: &str, game_pkg: &str, pct: u32) -> bool {
+    if game_pkg.is_empty() || !is_valid_package_name(game_pkg) {
+        return false;
+    }
+    let sdk: u32 = run_shell_args(app, serial, &["getprop", "ro.build.version.sdk"])
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if sdk < 31 {
+        return false;
+    }
+    let (primary, fallback) = downscale_factors(pct);
+    let overlay_cfg = format!(
+        "mode=2,downscaleFactor={0}:mode=3,downscaleFactor={0}",
+        primary
+    );
+    let ov_ok = run_shell_args(
+        app,
+        serial,
+        &["device_config", "put", "game_overlay", game_pkg, &overlay_cfg],
+    )
+    .is_ok();
+
+    let mut cmd_ok = false;
+    if let Ok(out) = run_shell_args(app, serial, &["cmd", "game", "downscale", primary, game_pkg]) {
+        let low = out.to_lowercase();
+        if !low.contains("error") && !low.contains("unknown") {
+            cmd_ok = true;
+        }
+    }
+    if !cmd_ok {
+        if let Ok(out) =
+            run_shell_args(app, serial, &["cmd", "game", "downscale", fallback, game_pkg])
+        {
+            let low = out.to_lowercase();
+            if !low.contains("error") && !low.contains("unknown") {
+                cmd_ok = true;
+            }
+        }
+    }
+
+    let mode_ok = run_shell_args(app, serial, &["cmd", "game", "mode", "performance", game_pkg])
+        .is_ok()
+        || run_shell_args(app, serial, &["cmd", "game", "mode", "2", game_pkg]).is_ok();
+
+    cmd_ok || (ov_ok && mode_ok)
+}
+
+fn reset_per_game_downscale(app: &AppHandle, serial: &str, game_pkg: &str) {
+    if game_pkg.is_empty() || !is_valid_package_name(game_pkg) {
+        return;
+    }
+    let _ = run_shell_args(app, serial, &["cmd", "game", "downscale", "disable", game_pkg]);
+    let _ = run_shell_args(app, serial, &["cmd", "game", "mode", "standard", game_pkg]);
+    let _ = run_shell_args(app, serial, &["cmd", "game", "mode", "1", game_pkg]);
+    let _ = run_shell_args(app, serial, &["device_config", "delete", "game_overlay", game_pkg]);
+    let minus_pkg = format!("-{}", game_pkg);
+    let _ = run_shell_args(app, serial, &["dumpsys", "deviceidle", "whitelist", &minus_pkg]);
+}
+
 pub fn activate_game_turbo(
     app: &AppHandle,
     serial: &str,
@@ -723,31 +809,45 @@ pub fn activate_game_turbo(
 
     let mut warnings = Vec::new();
 
-    // Proportional display scaling from Physical size/density to keep touch targets aligned
+    // Prefer Android 12+ per-game downscaling (never resizes SystemUI or lockscreen).
+    // Only fall back to 8-pixel-aligned `wm size` on older Android devices with >720p screens.
     let mut applied_resolution = "Nativa (sin cambios)".to_string();
     let clamped_pct = scale_percent.clamp(60, 100);
     if clamped_pct < 100 {
-        let size_out = run_shell_args(app, serial, &["wm", "size"]).unwrap_or_default();
-        let density_out = run_shell_args(app, serial, &["wm", "density"]).unwrap_or_default();
-        if let (Some((w, h)), Some(dens)) = (parse_size_pair(&size_out), parse_density(&density_out))
-        {
-            let new_w = ((w * clamped_pct) / 100) & !1;
-            let new_h = ((h * clamped_pct) / 100) & !1;
-            let new_d = ((dens * clamped_pct) / 100).max(160);
-            let dim = format!("{}x{}", new_w, new_h);
-            match run_shell_args(app, serial, &["wm", "size", &dim]) {
-                Ok(_) => {
-                    let ds = new_d.to_string();
-                    if let Err(e) = run_shell_args(app, serial, &["wm", "density", &ds]) {
-                        warnings.push(format!("No se pudo ajustar DPI: {}", e));
-                    }
-                    applied_resolution = format!("{} ({}%)", dim, clamped_pct);
-                }
-                Err(e) => warnings.push(format!("No se pudo escalar resolución: {}", e)),
-            }
+        if try_per_game_downscale(app, serial, &game_package, clamped_pct) {
+            applied_resolution = format!("{}% (solo dentro del juego • pantalla intacta)", clamped_pct);
         } else {
-            warnings.push("No se pudo leer la resolución física del equipo.".into());
+            let size_out = run_shell_args(app, serial, &["wm", "size"]).unwrap_or_default();
+            let density_out = run_shell_args(app, serial, &["wm", "density"]).unwrap_or_default();
+            if let (Some((w, h)), Some(dens)) =
+                (parse_size_pair(&size_out), parse_density(&density_out))
+            {
+                let (new_w, new_h) = align_resolution_safe(w, h, clamped_pct);
+                if w <= 720 || new_w < 540 {
+                    warnings.push(
+                        "Pantalla nativa <=720p: se mantuvo resolución nativa para proteger el sistema."
+                            .into(),
+                    );
+                } else {
+                    let new_d = ((dens * clamped_pct) / 100).max(180);
+                    let dim = format!("{}x{}", new_w, new_h);
+                    match run_shell_args(app, serial, &["wm", "size", &dim]) {
+                        Ok(_) => {
+                            let ds = new_d.to_string();
+                            if let Err(e) = run_shell_args(app, serial, &["wm", "density", &ds]) {
+                                warnings.push(format!("No se pudo ajustar DPI: {}", e));
+                            }
+                            applied_resolution = format!("{} ({}%)", dim, clamped_pct);
+                        }
+                        Err(e) => warnings.push(format!("No se pudo escalar resolución: {}", e)),
+                    }
+                }
+            } else {
+                warnings.push("No se pudo leer la resolución física del equipo.".into());
+            }
         }
+    } else if !game_package.is_empty() {
+        reset_per_game_downscale(app, serial, &game_package);
     }
 
     // Speed up system animations
@@ -761,7 +861,7 @@ pub fn activate_game_turbo(
         }
     }
 
-    // Pause heavy background apps safely
+    // Pause heavy background apps safely (without `am kill-all` which can kill helper daemons)
     let mut paused_apps = Vec::new();
     for pkg in &safe_pause {
         let op_ok = run_shell_args(
@@ -770,6 +870,11 @@ pub fn activate_game_turbo(
             &["cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "ignore"],
         )
         .is_ok();
+        let _ = run_shell_args(
+            app,
+            serial,
+            &["cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "ignore"],
+        );
         let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", pkg, "restricted"]);
         let _ = run_shell_args(app, serial, &["am", "force-stop", pkg]);
         if op_ok {
@@ -777,11 +882,23 @@ pub fn activate_game_turbo(
         }
     }
 
-    let _ = run_shell_args(app, serial, &["am", "kill-all"]);
-    let _ = run_shell_args(app, serial, &["pm", "trim-caches", "512M"]);
+    let _ = run_shell_args(app, serial, &["pm", "trim-caches", "999G"]);
 
-    // Pre-compile selected game for smoother frametimes
+    // Give exclusive priority & pre-compile selected game for smoother frametimes
     let compiled_game = if !game_package.is_empty() && is_valid_package_name(&game_package) {
+        let _ = run_shell_args(
+            app,
+            serial,
+            &["cmd", "appops", "set", &game_package, "RUN_IN_BACKGROUND", "allow"],
+        );
+        let _ = run_shell_args(
+            app,
+            serial,
+            &["cmd", "appops", "set", &game_package, "RUN_ANY_IN_BACKGROUND", "allow"],
+        );
+        let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", &game_package, "active"]);
+        let plus_pkg = format!("+{}", game_package);
+        let _ = run_shell_args(app, serial, &["dumpsys", "deviceidle", "whitelist", &plus_pkg]);
         match run_shell_args(
             app,
             serial,
@@ -814,9 +931,18 @@ pub fn deactivate_game_turbo(
     paused_apps: Vec<String>,
     backup_id: Option<String>,
 ) -> Result<String, String> {
+    let mut game_from_label: Option<String> = None;
     if let Some(id) = backup_id.as_deref() {
         if let Ok(snap) = load_backup_verified(app, serial, id) {
             restore_display_from_snapshot(app, serial, &snap);
+            if let Some(start) = snap.label.find('(') {
+                if let Some(end) = snap.label[start + 1..].find(')') {
+                    let g = &snap.label[start + 1..start + 1 + end];
+                    if is_valid_package_name(g) {
+                        game_from_label = Some(g.to_string());
+                    }
+                }
+            }
         } else {
             let _ = run_shell_args(app, serial, &["wm", "size", "reset"]);
             let _ = run_shell_args(app, serial, &["wm", "density", "reset"]);
@@ -840,12 +966,21 @@ pub fn deactivate_game_turbo(
         }
     }
 
+    if let Some(game_pkg) = game_from_label.as_deref() {
+        reset_per_game_downscale(app, serial, game_pkg);
+    }
+
     for pkg in dedup_packages(paused_apps) {
         if is_valid_package_name(&pkg) {
             let _ = run_shell_args(
                 app,
                 serial,
                 &["cmd", "appops", "set", &pkg, "RUN_IN_BACKGROUND", "allow"],
+            );
+            let _ = run_shell_args(
+                app,
+                serial,
+                &["cmd", "appops", "set", &pkg, "RUN_ANY_IN_BACKGROUND", "allow"],
             );
             let _ = run_shell_args(app, serial, &["am", "set-standby-bucket", &pkg, "active"]);
         }
@@ -892,5 +1027,13 @@ mod tests {
     fn deduplicates_packages_preserving_order() {
         let res = dedup_packages(vec!["a.b".into(), "c.d".into(), "a.b".into()]);
         assert_eq!(res, vec!["a.b", "c.d"]);
+    }
+
+    #[test]
+    fn aligns_resolution_to_multiples_of_eight_and_maps_factors() {
+        assert_eq!(align_resolution_safe(1080, 2400, 75), (808, 1800));
+        assert_eq!(downscale_factors(75), ("0.75", "0.7"));
+        assert_eq!(downscale_factors(85), ("0.85", "0.8"));
+        assert_eq!(downscale_factors(65), ("0.65", "0.6"));
     }
 }

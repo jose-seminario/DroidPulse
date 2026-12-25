@@ -57,6 +57,7 @@ class MainActivity : Activity() {
     private var lastPing: PingReport? = null
     private var lastNet: NetworkStatus? = null
     private var xiaomiSecMissing = false
+    private var displayOverrideActive = false
     private var activeTurboBackup: BackupSnapshot? = null
     private val selectedYellow = mutableSetOf<String>()
     private var selectedGamePkg: String = ""
@@ -111,6 +112,7 @@ class MainActivity : Activity() {
         try {
             shell = ShizukuShell(this)
             engine = OptimizerEngine(this, shell)
+            activeTurboBackup = engine.loadActiveTurboSnapshot()
 
             val b = (Build.BRAND ?: "").lowercase()
             selectedBrandGuide = when {
@@ -427,6 +429,10 @@ class MainActivity : Activity() {
             val rep = engine.generateRadiography()
             val net = engine.getNetworkStatus()
             xiaomiSecMissing = engine.checkXiaomiSecurityMissing()
+            displayOverrideActive = engine.hasDisplayOverrideActive()
+            if (activeTurboBackup == null) {
+                activeTurboBackup = engine.loadActiveTurboSnapshot()
+            }
             lastReport = rep
             lastNet = net
             if (selectedGamePkg.isBlank() && rep.games.isNotEmpty()) {
@@ -920,11 +926,12 @@ class MainActivity : Activity() {
         activeTurboBackup?.let { bkp ->
             container.addView(makeCard(cEmerald).apply {
                 addView(sectionTitle("Modo Juego Turbo ACTIVO", cEmerald))
-                addView(bodyText("Respaldo guardado: ${bkp.id}"))
+                addView(bodyText("Respaldo activo: ${bkp.id}"))
                 addView(makeButton("Volver a la normalidad", Color.WHITE, cBg) {
                     runTask {
                         val msg = engine.deactivateGameTurbo(bkp)
                         activeTurboBackup = null
+                        displayOverrideActive = engine.hasDisplayOverrideActive()
                         lastReport = engine.generateRadiography()
                         safeUi { toast(msg) }
                     }
@@ -936,11 +943,30 @@ class MainActivity : Activity() {
             })
         }
 
-        val gameOptions = mutableListOf("Solo escalar pantalla y pausar apps" to "")
+        if (displayOverrideActive && activeTurboBackup == null) {
+            container.addView(makeCard(cAmber).apply {
+                addView(sectionTitle("Resolución modificada detectada en tu pantalla", cAmber))
+                addView(bodyText("Si tu pantalla quedó escalada por una sesión anterior, pulsa aquí para restaurarla al 100% nativo al instante."))
+                addView(makeButton("Restaurar pantalla original (100%)", cAmber, cBg) {
+                    runTask {
+                        val msg = engine.emergencyResetDisplayAndAnimations(rep.games.map { it.pkg })
+                        displayOverrideActive = engine.hasDisplayOverrideActive()
+                        safeUi { toast(msg) }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply {
+                        topMargin = dp(8)
+                    }
+                })
+            })
+        }
+
+        val gameOptions = mutableListOf<Pair<String, String>>()
         rep.games.forEach { gameOptions.add("${it.icon} ${it.name}" to it.pkg) }
         rep.userPackages.filter { pkg -> rep.games.none { it.pkg == pkg } }.forEach { pkg ->
             gameOptions.add(pkg to pkg)
         }
+        gameOptions.add("Solo bloquear 2do plano y animaciones (sin juego específico)" to "")
 
         container.addView(makeCard().apply {
             addView(sectionTitle("1. Elige tu juego", cEmerald))
@@ -950,9 +976,10 @@ class MainActivity : Activity() {
             }
             addView(spinner)
 
-            addView(sectionTitle("2. Escalado de resolución temporal", cSky).apply {
-                setPadding(0, dp(12), 0, dp(4))
+            addView(sectionTitle("2. Escalado interno del juego (Seguro)", cSky).apply {
+                setPadding(0, dp(12), 0, dp(2))
             })
+            addView(bodyText("En Android 12+ escala SOLO el juego (Game Mode) sin encoger tu pantalla, teclado, huella ni apagar Shizuku."))
             val scales = listOf(100 to "100% Nativa", 85 to "85% Balanceado", 75 to "75% Recomendado", 65 to "65% Máximo FPS")
             val scaleSpinner = makeDarkSpinner(scales.map { it.second }).apply {
                 val sIdx = scales.indexOfFirst { it.first == selectedScalePct }
@@ -967,13 +994,32 @@ class MainActivity : Activity() {
                 selectedScalePct = chosenScale
                 val pauseApps = rep.apps.filter { !it.isSystem && it.level != "red" && it.pkg != chosenGame }.map { it.pkg }
                 runTask {
-                    val (bkp, msg) = engine.activateGameTurbo(chosenGame, chosenScale, pauseApps)
+                    val (bkp, msg) = engine.activateGameTurbo(chosenGame, chosenScale, pauseApps, false)
                     activeTurboBackup = bkp
+                    displayOverrideActive = engine.hasDisplayOverrideActive()
                     safeUi { showInfo("Modo Juego Turbo", msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply {
                     topMargin = dp(14)
+                }
+            })
+
+            addView(makeButton("Restaurar pantalla y animaciones (100%)", cDark, cMuted, cBorder) {
+                runTask {
+                    val bkp = activeTurboBackup
+                    val msg = if (bkp != null) {
+                        engine.deactivateGameTurbo(bkp)
+                    } else {
+                        engine.emergencyResetDisplayAndAnimations(rep.games.map { it.pkg })
+                    }
+                    activeTurboBackup = null
+                    displayOverrideActive = engine.hasDisplayOverrideActive()
+                    safeUi { toast(msg) }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
+                    topMargin = dp(8)
                 }
             })
         })
@@ -1126,6 +1172,8 @@ class MainActivity : Activity() {
                     runTask {
                         val msg = engine.restoreBackup(chosen.id)
                         activeTurboBackup = null
+                        engine.saveActiveTurboId(null)
+                        displayOverrideActive = engine.hasDisplayOverrideActive()
                         lastReport = engine.generateRadiography()
                         safeUi { showInfo("Restauración", msg) }
                     }

@@ -119,6 +119,52 @@ class OptimizerEngine(
     private val backupsDir: File
         get() = File(context.filesDir, "backups").apply { mkdirs() }
 
+    private val activeTurboFile: File
+        get() = File(context.filesDir, "active_turbo_id.txt")
+
+    fun saveActiveTurboId(backupId: String?) {
+        try {
+            if (backupId.isNullOrBlank()) {
+                if (activeTurboFile.exists()) activeTurboFile.delete()
+            } else {
+                activeTurboFile.writeText(backupId.trim())
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadActiveTurboSnapshot(): BackupSnapshot? {
+        return try {
+            if (!activeTurboFile.exists()) return null
+            val id = activeTurboFile.readText().trim()
+            if (id.isBlank()) return null
+            listBackups().firstOrNull { it.id == id }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun hasDisplayOverrideActive(): Boolean {
+        val out = shell.exec("wm", "size").stdout
+        val dens = shell.exec("wm", "density").stdout
+        return out.contains("Override size") || dens.contains("Override density")
+    }
+
+    fun emergencyResetDisplayAndAnimations(knownGames: List<String> = emptyList()): String {
+        shell.exec("wm", "size", "reset")
+        shell.exec("wm", "density", "reset")
+        shell.exec("settings", "put", "global", "window_animation_scale", "1.0")
+        shell.exec("settings", "put", "global", "transition_animation_scale", "1.0")
+        shell.exec("settings", "put", "global", "animator_duration_scale", "1.0")
+        for (pkg in knownGames) {
+            if (Safety.isValidPackageName(pkg)) {
+                resetPerGameDownscale(pkg)
+            }
+        }
+        saveActiveTurboId(null)
+        return "Pantalla (100% nativa) y animaciones restauradas."
+    }
+
     /**
      * Real local device telemetry available even BEFORE Shizuku is started.
      * Every subsystem is isolated in try/catch so OEM framework quirks
@@ -529,7 +575,8 @@ class OptimizerEngine(
                 failed.add("$pkg: ${res.bestMessage}")
             }
         }
-        shell.exec("am", "kill-all")
+        // Never run `am kill-all` on the phone itself because it kills background Shizuku Manager
+        // and OEM services; we only modify verified non-protected packages above.
         shell.exec("pm", "trim-caches", "512M")
         val after = readLocalMetrics()
         val gained = (after.ramAvailableMb - before.ramAvailableMb).coerceAtLeast(0.0).roundToInt()
@@ -558,7 +605,6 @@ class OptimizerEngine(
     fun boostRam(targets: List<String>): String {
         val protected = getDynamicProtected()
         val before = readLocalMetrics()
-        shell.exec("am", "kill-all")
         shell.exec("pm", "trim-caches", "512M")
         var stopped = 0
         for (pkg in targets.distinct()) {
@@ -568,7 +614,7 @@ class OptimizerEngine(
         }
         val after = readLocalMetrics()
         val gained = (after.ramAvailableMb - before.ramAvailableMb).coerceAtLeast(0.0).roundToInt()
-        return "RAM liberada: +$gained MB disponibles ($stopped apps detenidas)."
+        return "RAM liberada: +$gained MB disponibles ($stopped apps detenidas sin tocar Shizuku)."
     }
 
     private fun parseAnim(raw: String): String {
@@ -642,32 +688,100 @@ class OptimizerEngine(
             }
     }
 
-    fun activateGameTurbo(gamePkg: String, scalePct: Int, pausePkgs: List<String>): Pair<BackupSnapshot, String> {
+    private fun applyPerGameDownscale(gamePkg: String, clampedPct: Int): String? {
+        if (Build.VERSION.SDK_INT < 31 || gamePkg.isBlank() || !Safety.isValidPackageName(gamePkg)) {
+            return null
+        }
+        val primaryFactor = downscaleFactorForPercent(clampedPct)
+        val fallbackFactor = fallbackFactorForPercent(clampedPct)
+
+        // 1) Configure game_overlay intervention for Android 12+ GameManagerService
+        val overlayCfg = "mode=2,downscaleFactor=$primaryFactor:mode=3,downscaleFactor=$primaryFactor"
+        val ov = shell.exec("device_config", "put", "game_overlay", gamePkg, overlayCfg)
+
+        // 2) Try direct `cmd game downscale` (Android 13+) with primary or 0.1-step fallback
+        var cmdOk = false
+        val r1 = shell.exec("cmd", "game", "downscale", primaryFactor, gamePkg)
+        if (r1.ok && !r1.stdout.lowercase().contains("error") && !r1.stdout.lowercase().contains("unknown")) {
+            cmdOk = true
+        } else {
+            val r2 = shell.exec("cmd", "game", "downscale", fallbackFactor, gamePkg)
+            if (r2.ok && !r2.stdout.lowercase().contains("error") && !r2.stdout.lowercase().contains("unknown")) {
+                cmdOk = true
+            }
+        }
+
+        // 3) Activate Performance mode for the game
+        val modeRes = shell.exec("cmd", "game", "mode", "performance", gamePkg)
+        val mode2Res = if (!modeRes.ok) shell.exec("cmd", "game", "mode", "2", gamePkg) else modeRes
+
+        return if (cmdOk || ov.ok || mode2Res.ok) {
+            "$clampedPct% (solo dentro del juego • pantalla del celular intacta)"
+        } else {
+            null
+        }
+    }
+
+    private fun resetPerGameDownscale(gamePkg: String) {
+        if (!Safety.isValidPackageName(gamePkg)) return
+        shell.exec("cmd", "game", "downscale", "disable", gamePkg)
+        shell.exec("cmd", "game", "mode", "standard", gamePkg)
+        shell.exec("cmd", "game", "mode", "1", gamePkg)
+        shell.exec("device_config", "delete", "game_overlay", gamePkg)
+    }
+
+    fun activateGameTurbo(
+        gamePkg: String,
+        scalePct: Int,
+        pausePkgs: List<String>,
+        allowGlobalScreenFallback: Boolean = false,
+    ): Pair<BackupSnapshot, String> {
         val protected = getDynamicProtected()
         val safePause = pausePkgs.distinct().filter { it != gamePkg && Safety.assertSafeToModify(it, protected) == null }
-        val backup = createBackup("Respaldo Modo Juego ($gamePkg)", safePause, true)
+        val clamped = scalePct.coerceIn(60, 100)
+
+        var usedGlobalWm = false
+        val backup = createBackup("Respaldo Modo Juego ($gamePkg)", safePause, allowGlobalScreenFallback)
         val warnings = mutableListOf<String>()
 
-        val clamped = scalePct.coerceIn(60, 100)
-        var appliedRes = "Nativa"
+        var appliedRes = "100% Nativa"
         if (clamped < 100) {
-            val sizeOut = shell.exec("wm", "size").stdout
-            val densOut = shell.exec("wm", "density").stdout
-            val size = parseSizePairStatic(sizeOut, false)
-            val dens = parseDensityStatic(densOut, false)
-            if (size != null && dens != null) {
-                val nw = ((size.first * clamped) / 100) and 1.inv()
-                val nh = ((size.second * clamped) / 100) and 1.inv()
-                val nd = ((dens * clamped) / 100).coerceAtLeast(160)
-                val r = shell.exec("wm", "size", "${nw}x${nh}")
-                if (r.ok) {
-                    val dr = shell.exec("wm", "density", nd.toString())
-                    if (!dr.ok) warnings.add("DPI: ${dr.bestMessage}")
-                    appliedRes = "${nw}x${nh} ($clamped%)"
+            // SAFE METHOD 1: Per-game downscaling (Android 12+) — never touches SystemUI, lockscreen, or Shizuku!
+            val perGame = applyPerGameDownscale(gamePkg, clamped)
+            if (perGame != null) {
+                appliedRes = perGame
+            } else if (allowGlobalScreenFallback) {
+                // OPTIONAL FALLBACK (Android <= 11): 8-pixel aligned + minimum 540px guard
+                val sizeOut = shell.exec("wm", "size").stdout
+                val densOut = shell.exec("wm", "density").stdout
+                val size = parseSizePairStatic(sizeOut, false)
+                val dens = parseDensityStatic(densOut, false)
+                if (size != null && dens != null) {
+                    val (nw, nh) = alignResolutionSafe(size.first, size.second, clamped)
+                    if (nw < 540 || size.first <= 720) {
+                        warnings.add("Pantalla nativa <=720p: se mantuvo resolución nativa para evitar fallos del sistema.")
+                    } else {
+                        val nd = ((dens * clamped) / 100).coerceAtLeast(180)
+                        val r = shell.exec("wm", "size", "${nw}x${nh}")
+                        if (r.ok) {
+                            usedGlobalWm = true
+                            val dr = shell.exec("wm", "density", nd.toString())
+                            if (!dr.ok) warnings.add("DPI: ${dr.bestMessage}")
+                            appliedRes = "${nw}x${nh} ($clamped% global)"
+                        } else {
+                            warnings.add("Resolución: ${r.bestMessage}")
+                        }
+                    }
+                }
+            } else {
+                appliedRes = if (gamePkg.isBlank()) {
+                    "Nativa (elige un juego arriba para escalar al $clamped% sin alterar tu pantalla)"
                 } else {
-                    warnings.add("Resolución: ${r.bestMessage}")
+                    "Nativa (Android ${Build.VERSION.RELEASE} no soporta escalado por juego; pantalla protegida)"
                 }
             }
+        } else if (gamePkg.isNotBlank() && Safety.isValidPackageName(gamePkg)) {
+            resetPerGameDownscale(gamePkg)
         }
 
         listOf(
@@ -686,7 +800,7 @@ class OptimizerEngine(
             shell.exec("am", "set-standby-bucket", pkg, "restricted")
             shell.exec("am", "force-stop", pkg)
         }
-        shell.exec("am", "kill-all")
+        // NOTE: Do NOT call `am kill-all` here — it kills Shizuku Manager in the background on several ROMs!
         shell.exec("pm", "trim-caches", "999G")
 
         val compiled = if (gamePkg.isNotBlank() && Safety.isValidPackageName(gamePkg)) {
@@ -700,22 +814,35 @@ class OptimizerEngine(
             false
         }
 
+        val finalBackup = if (usedGlobalWm != backup.restoreDisplay) {
+            backup.copy(restoreDisplay = true)
+        } else {
+            backup
+        }
+        saveActiveTurboId(finalBackup.id)
+
         val msg = buildString {
-            append("Turbo activo • Resolución: $appliedRes • $paused apps pausadas")
-            if (compiled) append(" • Juego pre-compilado")
+            append("Turbo activo • Resolución: $appliedRes • $paused apps bloqueadas en 2do plano")
+            if (compiled) append(" • Juego optimizado")
             if (warnings.isNotEmpty()) append("\nAvisos: ${warnings.joinToString(" | ")}")
         }
-        return backup to msg
+        return finalBackup to msg
     }
 
     fun deactivateGameTurbo(backup: BackupSnapshot): String {
-        restoreDisplay(
-            backup.prevWmSize,
-            backup.prevWmDensity,
-            backup.prevAnimWindow,
-            backup.prevAnimTransition,
-            backup.prevAnimAnimator,
-        )
+        if (backup.restoreDisplay || hasDisplayOverrideActive()) {
+            restoreDisplay(
+                backup.prevWmSize,
+                backup.prevWmDensity,
+                backup.prevAnimWindow,
+                backup.prevAnimTransition,
+                backup.prevAnimAnimator,
+            )
+        } else {
+            shell.exec("settings", "put", "global", "window_animation_scale", "1.0")
+            shell.exec("settings", "put", "global", "transition_animation_scale", "1.0")
+            shell.exec("settings", "put", "global", "animator_duration_scale", "1.0")
+        }
         for (pkg in backup.modifiedPackages) {
             if (Safety.isValidPackageName(pkg)) {
                 shell.exec("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow")
@@ -726,9 +853,11 @@ class OptimizerEngine(
         val match = Regex("""\(([^)]+)\)""").find(backup.label)
         val gamePkg = match?.groupValues?.getOrNull(1)
         if (!gamePkg.isNullOrBlank() && Safety.isValidPackageName(gamePkg)) {
+            resetPerGameDownscale(gamePkg)
             shell.exec("dumpsys", "deviceidle", "whitelist", "-$gamePkg")
         }
-        return "Pantalla, animaciones y apps restauradas a la normalidad."
+        saveActiveTurboId(null)
+        return "Modo Juego desactivado: pantalla, animaciones y apps restauradas."
     }
 
     fun getNetworkStatus(): NetworkStatus {
@@ -923,6 +1052,28 @@ class OptimizerEngine(
             val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains(":") } else null
             val line = raw.lines().firstOrNull { it.contains(tag) } ?: fallback ?: return null
             return line.substringAfter(':').trim().toIntOrNull()
+        }
+
+        /** Aligns scaled width and height to multiples of 8 pixels for GPU/HWC framebuffer stride safety. */
+        fun alignResolutionSafe(width: Int, height: Int, pct: Int): Pair<Int, Int> {
+            val nw = (((width * pct) / 100) and 7.inv()).coerceAtLeast(320)
+            val nh = (((height * pct) / 100) and 7.inv()).coerceAtLeast(320)
+            return nw to nh
+        }
+
+        fun downscaleFactorForPercent(pct: Int): String = when {
+            pct >= 90 -> "0.9"
+            pct >= 80 -> "0.85"
+            pct >= 72 -> "0.75"
+            pct >= 68 -> "0.7"
+            else -> "0.65"
+        }
+
+        fun fallbackFactorForPercent(pct: Int): String = when {
+            pct >= 90 -> "0.9"
+            pct >= 80 -> "0.8"
+            pct >= 70 -> "0.7"
+            else -> "0.6"
         }
     }
 }

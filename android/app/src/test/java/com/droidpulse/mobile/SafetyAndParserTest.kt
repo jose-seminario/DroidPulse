@@ -51,4 +51,18 @@ class SafetyAndParserTest {
         assertEquals(440, OptimizerEngine.parseDensityStatic(rawDens, false))
         assertEquals(330, OptimizerEngine.parseDensityStatic(rawDens, true))
     }
+
+    @Test
+    fun alignsResolutionToMultiplesOfEightAndMapsDownscaleFactors() {
+        val (w, h) = OptimizerEngine.alignResolutionSafe(1080, 2400, 75)
+        assertEquals(0, w % 8)
+        assertEquals(0, h % 8)
+        assertEquals(808, w)
+        assertEquals(1800, h)
+
+        assertEquals("0.75", OptimizerEngine.downscaleFactorForPercent(75))
+        assertEquals("0.85", OptimizerEngine.downscaleFactorForPercent(85))
+        assertEquals("0.65", OptimizerEngine.downscaleFactorForPercent(65))
+        assertEquals("0.7", OptimizerEngine.fallbackFactorForPercent(75))
+    }
 }
