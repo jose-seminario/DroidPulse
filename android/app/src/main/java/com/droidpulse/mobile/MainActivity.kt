@@ -49,21 +49,21 @@ class MainActivity : Activity() {
     private var uiReady = false
     private var listenersRegistered = false
 
-    private var activeTab = "radio"
-    private var busy = false
-    private var lastReport: Radiography? = null
-    private var lastUnused: List<Pair<String, String>> = emptyList()
-    private var lastFindings: List<SecurityFinding> = emptyList()
-    private var lastPing: PingReport? = null
-    private var lastNet: NetworkStatus? = null
-    private var xiaomiSecMissing = false
-    private var displayOverrideActive = false
-    private var activeTurboBackup: BackupSnapshot? = null
+    @Volatile private var activeTab = "radio"
+    @Volatile private var busy = false
+    @Volatile private var lastReport: Radiography? = null
+    @Volatile private var lastUnused: List<Pair<String, String>> = emptyList()
+    @Volatile private var lastFindings: List<SecurityFinding> = emptyList()
+    @Volatile private var lastPing: PingReport? = null
+    @Volatile private var lastNet: NetworkStatus? = null
+    @Volatile private var xiaomiSecMissing = false
+    @Volatile private var displayOverrideActive = false
+    @Volatile private var activeTurboBackup: BackupSnapshot? = null
     private val selectedYellow = mutableSetOf<String>()
-    private var selectedGamePkg: String = ""
-    private var selectedScalePct: Int = 75
-    private var selectedDns = "cloudflare"
-    private var selectedBrandGuide = "xiaomi"
+    @Volatile private var selectedGamePkg: String = ""
+    @Volatile private var selectedScalePct: Int = 75
+    @Volatile private var selectedDns = "cloudflare"
+    @Volatile private var selectedBrandGuide = "xiaomi"
 
     private val cBg = Color.parseColor("#0A0C10")
     private val cSurface = Color.parseColor("#11151C")
@@ -545,6 +545,10 @@ class MainActivity : Activity() {
 
     private fun refreshAll() {
         runTask {
+            if (!shell.ensureBound()) {
+                safeUi { showIssuePopup(Diagnostics.forBindFailed(engine.isXiaomiDevice())) }
+                return@runTask
+            }
             val rep = engine.generateRadiography()
             val net = engine.getNetworkStatus()
             xiaomiSecMissing = engine.checkXiaomiSecurityMissing()
@@ -955,8 +959,10 @@ class MainActivity : Activity() {
         })
 
         container.addView(makeCard(cAmber).apply {
-            addView(sectionTitle("Opcionales — tú decides (${yellows.size})", cAmber))
-            yellows.take(30).forEach { app ->
+            val limit = 40
+            val suffix = if (yellows.size > limit) " (mostrando top $limit por RAM)" else ""
+            addView(sectionTitle("Opcionales — tú decides (${yellows.size})$suffix", cAmber))
+            yellows.take(limit).forEach { app ->
                 val cb = CheckBox(this@MainActivity).apply {
                     text = if (app.liveRamMb > 0) "${app.label} (${app.liveRamMb} MB en uso)" else app.label
                     setTextColor(cText)
@@ -1337,8 +1343,10 @@ class MainActivity : Activity() {
                     val chosen = backups.getOrNull(which) ?: return@setItems
                     runTask {
                         val msg = engine.restoreBackup(chosen.id)
-                        activeTurboBackup = null
-                        engine.saveActiveTurboId(null)
+                        if (chosen.id == activeTurboBackup?.id || chosen.restoreDisplay) {
+                            activeTurboBackup = null
+                            engine.saveActiveTurboId(null)
+                        }
                         displayOverrideActive = engine.hasDisplayOverrideActive()
                         lastReport = engine.generateRadiography()
                         safeUi { showInfo("Restauración", msg) }

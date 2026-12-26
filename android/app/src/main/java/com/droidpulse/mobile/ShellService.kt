@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -79,7 +80,17 @@ class ShellService() : IShellService.Stub() {
             }
             outThread.start()
             errThread.start()
-            val exitCode = process.waitFor()
+            val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (!finished) {
+                try {
+                    process.destroyForcibly()
+                } catch (_: Throwable) {
+                }
+                outThread.join(1000)
+                errThread.join(1000)
+                return errorJson("Tiempo de espera agotado (${COMMAND_TIMEOUT_SECONDS}s) ejecutando comando.")
+            }
+            val exitCode = process.exitValue()
             outThread.join(3000)
             errThread.join(3000)
 
@@ -115,6 +126,7 @@ class ShellService() : IShellService.Stub() {
     }
 
     companion object {
+        const val COMMAND_TIMEOUT_SECONDS = 12L
         const val MAX_OUTPUT_CHARS = 220_000
         const val MAX_ERR_CHARS = 24_000
 

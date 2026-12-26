@@ -159,7 +159,7 @@ fn resolve_package_uid(app: &AppHandle, serial: &str, pkg: &str) -> Option<Strin
 
     if let Ok(dump_uid) = run_shell_args(app, serial, &["dumpsys", "package", pkg]) {
         for token in dump_uid.split_whitespace() {
-            if let Some(uid) = token.strip_prefix("userId=") {
+            if let Some(uid) = token.strip_prefix("userId=").or_else(|| token.strip_prefix("appId=")) {
                 let clean = uid.trim_end_matches(|c: char| !c.is_ascii_digit());
                 if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit()) {
                     return Some(clean.to_string());

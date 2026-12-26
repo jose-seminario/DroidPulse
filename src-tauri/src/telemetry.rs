@@ -282,6 +282,41 @@ pub fn parse_ps_rss(ps_out: &str) -> HashMap<String, f64> {
     process_map
 }
 
+pub fn parse_dumpsys_meminfo_pss(stdout: &str) -> HashMap<String, f64> {
+    let mut map: HashMap<String, f64> = HashMap::new();
+    let mut in_section = false;
+    for line in stdout.lines() {
+        if line.contains("Total PSS by process") {
+            in_section = true;
+            continue;
+        }
+        if in_section && line.trim().is_empty() && !map.is_empty() {
+            break;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(':') else {
+            continue;
+        };
+        let digits: String = left.chars().filter(|c| c.is_ascii_digit()).collect();
+        let Ok(kb) = digits.parse::<f64>() else {
+            continue;
+        };
+        let Some(raw_name) = right.trim().split_whitespace().next() else {
+            continue;
+        };
+        let pkg = raw_name.split(':').next().unwrap_or(raw_name);
+        if pkg.contains('.') && kb > 1024.0 {
+            *map.entry(pkg.to_string()).or_insert(0.0) += kb / 1024.0;
+        }
+    }
+    for val in map.values_mut() {
+        *val = (*val * 10.0).round() / 10.0;
+    }
+    map
+}
+
 pub fn read_live_metrics_with_map(
     app: &AppHandle,
     serial: &str,
@@ -299,7 +334,11 @@ pub fn read_live_metrics_with_map(
 
     let ps_out =
         run_shell_args(app, serial, &["ps", "-A", "-o", "RSS,NAME"]).unwrap_or_default();
-    let process_map = parse_ps_rss(&ps_out);
+    let mut process_map = parse_ps_rss(&ps_out);
+    if process_map.is_empty() {
+        let mem_pss = run_shell(app, serial, "dumpsys meminfo | head -n 90").unwrap_or_default();
+        process_map = parse_dumpsys_meminfo_pss(&mem_pss);
+    }
 
     let mut top_processes: Vec<ProcessMetric> = process_map
         .iter()
@@ -504,6 +543,20 @@ pub fn has_granted_permission(perm_dump: &str, perm: &str) -> bool {
     perm_dump.lines().any(|line| line.contains(&needle))
 }
 
+pub fn has_appops_allow(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let low = line.trim().to_lowercase();
+        if low.contains("disallow") || low.contains("not allowed") {
+            return false;
+        }
+        low == "allow"
+            || low.contains(": allow")
+            || low.contains("=allow")
+            || low.ends_with(" allow")
+            || low.contains(" allow;")
+    })
+}
+
 pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<SecurityFinding>, String> {
     let raw = run_shell_args(app, serial, &["pm", "list", "packages", "-3", "-i"])?;
     let enabled_acc = run_shell_args(
@@ -518,75 +571,89 @@ pub fn scan_security_risks(app: &AppHandle, serial: &str) -> Result<Vec<Security
     )
     .unwrap_or_default();
 
+    let targets: Vec<(String, String, bool)> = raw
+        .lines()
+        .filter_map(parse_package_installer_line)
+        .collect();
+
     let mut findings = Vec::new();
+    let watched = [
+        ("android.permission.SYSTEM_ALERT_WINDOW", "Dibujar sobre otras apps"),
+        ("android.permission.BIND_ACCESSIBILITY_SERVICE", "Control de Accesibilidad"),
+        ("android.permission.READ_SMS", "Leer tus SMS / códigos"),
+        ("android.permission.RECEIVE_SMS", "Interceptar SMS"),
+        ("android.permission.REQUEST_INSTALL_PACKAGES", "Instalar otras apps"),
+        ("android.permission.READ_CALL_LOG", "Leer historial de llamadas"),
+    ];
 
-    for line in raw.lines() {
-        let Some((pkg, installer, is_sideloaded)) = parse_package_installer_line(line) else {
-            continue;
-        };
-
-        // Single batched shell call per package instead of 3-4 sequential round trips.
-        let batch_cmd = format!(
-            "dumpsys package {0} | grep -E 'granted=true'; echo '===DP_OVERLAY==='; cmd appops get {0} SYSTEM_ALERT_WINDOW; echo '===DP_INSTALL==='; cmd appops get {0} REQUEST_INSTALL_PACKAGES",
-            pkg
-        );
-        let combined = run_shell(app, serial, &batch_cmd).unwrap_or_default();
-        let (perm_dump, rest) = combined.split_once("===DP_OVERLAY===").unwrap_or((&combined, ""));
-        let (overlay_op, install_op) = rest.split_once("===DP_INSTALL===").unwrap_or((rest, ""));
-
-        let watched = [
-            ("android.permission.SYSTEM_ALERT_WINDOW", "Dibujar sobre otras apps"),
-            ("android.permission.BIND_ACCESSIBILITY_SERVICE", "Control de Accesibilidad"),
-            ("android.permission.READ_SMS", "Leer tus SMS / códigos"),
-            ("android.permission.RECEIVE_SMS", "Interceptar SMS"),
-            ("android.permission.REQUEST_INSTALL_PACKAGES", "Instalar otras apps"),
-            ("android.permission.READ_CALL_LOG", "Leer historial de llamadas"),
-        ];
-
-        let mut dangerous_permissions = Vec::new();
-        for (perm, friendly) in watched {
-            let granted = match perm {
-                "android.permission.SYSTEM_ALERT_WINDOW" => {
-                    overlay_op.contains("allow") || has_granted_permission(perm_dump, perm)
-                }
-                "android.permission.REQUEST_INSTALL_PACKAGES" => {
-                    install_op.contains("allow") || has_granted_permission(perm_dump, perm)
-                }
-                "android.permission.BIND_ACCESSIBILITY_SERVICE" => {
-                    enabled_acc.split(':').any(|entry| {
-                        entry.trim().starts_with(&format!("{}/", pkg))
-                    })
-                }
-                _ => has_granted_permission(perm_dump, perm),
-            };
-            if granted {
-                dangerous_permissions.push(friendly.to_string());
-            }
+    // Batch 12 packages per adb shell invocation for ~10x faster scanning on real phones.
+    for chunk in targets.chunks(12) {
+        let mut script = String::new();
+        for (pkg, _, _) in chunk {
+            script.push_str(&format!(
+                "echo '===DP_PKG:{0}==='; dumpsys package {0} | grep -E 'granted=true'; echo '===DP_OVERLAY==='; cmd appops get {0} SYSTEM_ALERT_WINDOW; echo '===DP_INSTALL==='; cmd appops get {0} REQUEST_INSTALL_PACKAGES; ",
+                pkg
+            ));
         }
+        let combined = run_shell(app, serial, &script).unwrap_or_default();
 
-        if !dangerous_permissions.is_empty() && (is_sideloaded || dangerous_permissions.len() >= 2) {
-            let risk_level = if is_sideloaded && dangerous_permissions.len() >= 2 {
-                "high".to_string()
-            } else {
-                "medium".to_string()
-            };
-            let summary = if is_sideloaded {
-                format!(
-                    "Origen fuera de tienda oficial ({}) con permisos sensibles activos.",
-                    installer
-                )
-            } else {
-                "Acumula múltiples permisos de alto privilegio en segundo plano.".to_string()
-            };
+        for (pkg, installer, is_sideloaded) in chunk {
+            let marker = format!("===DP_PKG:{}===", pkg);
+            let pkg_block = combined
+                .split_once(&marker)
+                .map(|(_, after)| after.split_once("===DP_PKG:").map(|(b, _)| b).unwrap_or(after))
+                .unwrap_or("");
 
-            findings.push(SecurityFinding {
-                package: pkg,
-                installer,
-                is_sideloaded,
-                risk_level,
-                dangerous_permissions,
-                summary,
-            });
+            let (perm_dump, rest) = pkg_block
+                .split_once("===DP_OVERLAY===")
+                .unwrap_or((pkg_block, ""));
+            let (overlay_op, install_op) = rest.split_once("===DP_INSTALL===").unwrap_or((rest, ""));
+
+            let mut dangerous_permissions = Vec::new();
+            for (perm, friendly) in watched {
+                let granted = match perm {
+                    "android.permission.SYSTEM_ALERT_WINDOW" => {
+                        has_appops_allow(overlay_op) || has_granted_permission(perm_dump, perm)
+                    }
+                    "android.permission.REQUEST_INSTALL_PACKAGES" => {
+                        has_appops_allow(install_op) || has_granted_permission(perm_dump, perm)
+                    }
+                    "android.permission.BIND_ACCESSIBILITY_SERVICE" => enabled_acc
+                        .split(':')
+                        .any(|entry| entry.trim().starts_with(&format!("{}/", pkg))),
+                    _ => has_granted_permission(perm_dump, perm),
+                };
+                if granted {
+                    dangerous_permissions.push(friendly.to_string());
+                }
+            }
+
+            if !dangerous_permissions.is_empty()
+                && (*is_sideloaded || dangerous_permissions.len() >= 2)
+            {
+                let risk_level = if *is_sideloaded && dangerous_permissions.len() >= 2 {
+                    "high".to_string()
+                } else {
+                    "medium".to_string()
+                };
+                let summary = if *is_sideloaded {
+                    format!(
+                        "Origen fuera de tienda oficial ({}) con permisos sensibles activos.",
+                        installer
+                    )
+                } else {
+                    "Acumula múltiples permisos de alto privilegio en segundo plano.".to_string()
+                };
+
+                findings.push(SecurityFinding {
+                    package: pkg.clone(),
+                    installer: installer.clone(),
+                    is_sideloaded: *is_sideloaded,
+                    risk_level,
+                    dangerous_permissions,
+                    summary,
+                });
+            }
         }
     }
 
@@ -657,5 +724,20 @@ mod tests {
         assert!(has_granted_permission(dump, "android.permission.READ_SMS"));
         assert!(!has_granted_permission(dump, "android.permission.RECEIVE_SMS"));
         assert!(!has_granted_permission(dump, "android.permission.READ_CALL_LOG"));
+    }
+
+    #[test]
+    fn parses_dumpsys_meminfo_fallback_and_appops_allow() {
+        let mem = "Total PSS by process:\n    214,512K: com.facebook.katana (pid 4120)\n    102,400K: com.zhiliaoapp.musically:push (pid 5221)\n      512K: kworker\n";
+        let map = parse_dumpsys_meminfo_pss(mem);
+        assert!(map.contains_key("com.facebook.katana"));
+        assert!(map.contains_key("com.zhiliaoapp.musically"));
+        assert!(!map.contains_key("kworker"));
+
+        assert!(has_appops_allow("SYSTEM_ALERT_WINDOW: allow"));
+        assert!(has_appops_allow("Uid mode: allow;"));
+        assert!(!has_appops_allow("SYSTEM_ALERT_WINDOW: disallow"));
+        assert!(!has_appops_allow("not allowed"));
+        assert!(!has_appops_allow("No operations."));
     }
 }

@@ -50,6 +50,24 @@ object Diagnostics {
         }
     }
 
+    fun forBindFailed(isXiaomi: Boolean): DiagnosticIssue {
+        return if (isXiaomi) {
+            DiagnosticIssue(
+                title = "El sistema bloqueó el servicio de Shizuku",
+                message = "No es un error de DroidPulse. MIUI/HyperOS cerró o bloqueó el servicio auxiliar de Shizuku.\n\n1. Abre Ajustes → Batería → Shizuku y DroidPulse → Sin restricciones.\n2. Activa Opciones de desarrollador → 'Depuración USB (Ajustes de seguridad)'.\n3. Abre Shizuku, verifica que siga iniciado y vuelve aquí.",
+                actionLabel = "Abrir Shizuku",
+                action = DiagnosticAction.OPEN_SHIZUKU,
+            )
+        } else {
+            DiagnosticIssue(
+                title = "Tu teléfono bloqueó el servicio de Shizuku",
+                message = "No es un fallo de DroidPulse. En Tecno (HiOS), Infinix, Realme o Vivo, el gestor de batería o permisos bloquea procesos en segundo plano.\n\n1. Activa Opciones de desarrollador → 'Desactivar monitoreo de permisos'.\n2. En Phone Master / Batería permite ejecución en segundo plano para Shizuku y DroidPulse.\n3. Abre Shizuku y vuelve a intentar.",
+                actionLabel = "Abrir Opciones dev",
+                action = DiagnosticAction.OPEN_DEV_SETTINGS,
+            )
+        }
+    }
+
     fun classifyShellError(raw: String, isXiaomi: Boolean): DiagnosticIssue? {
         val low = raw.lowercase()
         if (low.isBlank()) return null

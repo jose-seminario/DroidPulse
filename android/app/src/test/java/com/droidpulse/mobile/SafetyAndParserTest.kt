@@ -88,4 +88,24 @@ class SafetyAndParserTest {
 
         assertNull(Diagnostics.classifyShellError("Success", false))
     }
+
+    @Test
+    fun parsesDumpsysMeminfoFallbackAndAppOpsAllow() {
+        val mem = """
+            Total PSS by process:
+                214,512K: com.facebook.katana (pid 4120 / activities)
+                102,400K: com.zhiliaoapp.musically:push (pid 5221)
+                  512K: kworker
+        """.trimIndent()
+        val map = OptimizerEngine.parseDumpsysMeminfoPss(mem)
+        assertTrue(map.containsKey("com.facebook.katana"))
+        assertTrue(map.containsKey("com.zhiliaoapp.musically"))
+        assertFalse(map.containsKey("kworker"))
+
+        assertTrue(OptimizerEngine.hasAppOpsAllow("SYSTEM_ALERT_WINDOW: allow"))
+        assertTrue(OptimizerEngine.hasAppOpsAllow("Uid mode: allow;"))
+        assertFalse(OptimizerEngine.hasAppOpsAllow("SYSTEM_ALERT_WINDOW: disallow"))
+        assertFalse(OptimizerEngine.hasAppOpsAllow("not allowed"))
+        assertFalse(OptimizerEngine.hasAppOpsAllow("No operations."))
+    }
 }

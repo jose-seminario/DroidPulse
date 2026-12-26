@@ -96,7 +96,7 @@ class ShizukuShell(private val context: Context) {
         }
     }
 
-    fun ensureBound(timeoutSeconds: Long = 8): Boolean {
+    fun ensureBound(timeoutSeconds: Long = 5): Boolean {
         service?.let {
             try {
                 if (it.asBinder().isBinderAlive) return true

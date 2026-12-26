@@ -1,8 +1,10 @@
 use crate::safety::{is_valid_endpoint, is_valid_serial};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "windows")]
@@ -65,14 +67,16 @@ pub fn resolve_adb_path(app: &AppHandle) -> PathBuf {
 pub fn run_adb_raw_with_status(app: &AppHandle, args: &[&str]) -> Result<(String, String, bool), String> {
     let adb_path = resolve_adb_path(app);
     let mut cmd = Command::new(&adb_path);
-    cmd.args(args);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd.output().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "ADB_NOT_FOUND: No se encontró adb.exe empaquetado ni en el sistema.".to_string()
         } else {
@@ -80,9 +84,55 @@ pub fn run_adb_raw_with_status(app: &AppHandle, args: &[&str]) -> Result<(String
         }
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Ok((stdout, stderr, output.status.success()))
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let timeout = if args.iter().any(|a| a.contains("ping") || a.contains("compile")) {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(20)
+    };
+    let start = Instant::now();
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(
+                        "ADB_TIMEOUT: El dispositivo tardó demasiado en responder. Revisa la pantalla del celular o reconecta el cable."
+                            .into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            Err(e) => return Err(format!("Error esperando ADB: {}", e)),
+        }
+    };
+
+    let out_bytes = out_thread.join().unwrap_or_default();
+    let err_bytes = err_thread.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
+    Ok((stdout, stderr, status.success()))
 }
 
 pub fn run_adb_raw(app: &AppHandle, args: &[&str]) -> Result<String, String> {

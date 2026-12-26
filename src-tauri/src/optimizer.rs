@@ -573,7 +573,6 @@ pub fn apply_cleanup(
         }
     }
 
-    let _ = run_shell_args(app, serial, &["am", "kill-all"]);
     let _ = run_shell_args(app, serial, &["pm", "trim-caches", "512M"]);
     let (after, _) = read_live_metrics_with_map(app, serial, &protected);
 
@@ -610,7 +609,6 @@ pub fn boost_ram_and_processes(
     let protected = get_dynamic_protected_packages(app, serial);
     let (before, _) = read_live_metrics_with_map(app, serial, &protected);
 
-    let _ = run_shell_args(app, serial, &["am", "kill-all"]);
     let _ = run_shell_args(app, serial, &["pm", "trim-caches", "512M"]);
 
     let mut paused_apps = Vec::new();
@@ -790,6 +788,7 @@ pub fn activate_game_turbo(
     game_package: String,
     scale_percent: u32,
     pause_packages: Vec<String>,
+    allow_global_fallback: bool,
 ) -> Result<GameTurboResult, String> {
     let protected: HashSet<String> = get_dynamic_protected_packages(app, serial);
 
@@ -805,18 +804,25 @@ pub fn activate_game_turbo(
     } else {
         format!("Respaldo Modo Juego ({})", game_package)
     };
-    let backup = create_backup(app, serial, &backup_label, safe_pause.clone(), true, false)?;
+    let backup = create_backup(
+        app,
+        serial,
+        &backup_label,
+        safe_pause.clone(),
+        allow_global_fallback,
+        false,
+    )?;
 
     let mut warnings = Vec::new();
 
     // Prefer Android 12+ per-game downscaling (never resizes SystemUI or lockscreen).
-    // Only fall back to 8-pixel-aligned `wm size` on older Android devices with >720p screens.
+    // Global `wm size` fallback is disabled unless explicitly enabled so existing custom DPIs stay safe.
     let mut applied_resolution = "Nativa (sin cambios)".to_string();
     let clamped_pct = scale_percent.clamp(60, 100);
     if clamped_pct < 100 {
         if try_per_game_downscale(app, serial, &game_package, clamped_pct) {
             applied_resolution = format!("{}% (solo dentro del juego • pantalla intacta)", clamped_pct);
-        } else {
+        } else if allow_global_fallback {
             let size_out = run_shell_args(app, serial, &["wm", "size"]).unwrap_or_default();
             let density_out = run_shell_args(app, serial, &["wm", "density"]).unwrap_or_default();
             if let (Some((w, h)), Some(dens)) =
@@ -845,6 +851,12 @@ pub fn activate_game_turbo(
             } else {
                 warnings.push("No se pudo leer la resolución física del equipo.".into());
             }
+        } else {
+            applied_resolution = "Nativa (Android <12: pantalla protegida sin cambios globales)".into();
+            warnings.push(
+                "Tu dispositivo no soporta escalado por juego (Android 12+); se mantendrá tu resolución y DPI intactos."
+                    .into(),
+            );
         }
     } else if !game_package.is_empty() {
         reset_per_game_downscale(app, serial, &game_package);
@@ -934,7 +946,17 @@ pub fn deactivate_game_turbo(
     let mut game_from_label: Option<String> = None;
     if let Some(id) = backup_id.as_deref() {
         if let Ok(snap) = load_backup_verified(app, serial, id) {
-            restore_display_from_snapshot(app, serial, &snap);
+            if snap.restore_display.unwrap_or(false) {
+                restore_display_from_snapshot(app, serial, &snap);
+            } else {
+                for key in [
+                    "window_animation_scale",
+                    "transition_animation_scale",
+                    "animator_duration_scale",
+                ] {
+                    let _ = run_shell_args(app, serial, &["settings", "put", "global", key, "1.0"]);
+                }
+            }
             if let Some(start) = snap.label.find('(') {
                 if let Some(end) = snap.label[start + 1..].find(')') {
                     let g = &snap.label[start + 1..start + 1 + end];

@@ -299,19 +299,17 @@ class OptimizerEngine(
 
     private fun readProcessRamMap(): Map<String, Double> {
         val ps = shell.exec("ps", "-A", "-o", "RSS,NAME")
-        if (!ps.ok) return emptyMap()
-        val map = mutableMapOf<String, Double>()
-        for (line in ps.stdout.lines().drop(1)) {
-            val parts = line.trim().split(Regex("\\s+"))
-            if (parts.size >= 2) {
-                val rssKb = parts[0].toDoubleOrNull() ?: continue
-                val name = parts[1].substringBefore(':')
-                if (name.contains('.') && rssKb > 1024.0) {
-                    map[name] = (map[name] ?: 0.0) + (rssKb / 1024.0)
-                }
-            }
+        if (ps.ok && ps.stdout.isNotBlank()) {
+            val parsed = parsePsRssMap(ps.stdout)
+            if (parsed.isNotEmpty()) return parsed
         }
-        return map.mapValues { ((it.value * 10.0).roundToInt()) / 10.0 }
+        // Fallback for OEM ROMs (e.g. HiOS/Tecno) where /proc ps is restricted or empty
+        val mem = shell.execShell("dumpsys meminfo | head -n 90")
+        if (mem.stdout.isNotBlank()) {
+            val parsed = parseDumpsysMeminfoPss(mem.stdout)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyMap()
     }
 
     fun isXiaomiDevice(): Boolean {
@@ -830,7 +828,7 @@ class OptimizerEngine(
     }
 
     fun deactivateGameTurbo(backup: BackupSnapshot): String {
-        if (backup.restoreDisplay || hasDisplayOverrideActive()) {
+        if (backup.restoreDisplay) {
             restoreDisplay(
                 backup.prevWmSize,
                 backup.prevWmDensity,
@@ -1002,8 +1000,8 @@ class OptimizerEngine(
             val perms = mutableListOf<String>()
             for ((perm, label) in watched) {
                 val granted = when (perm) {
-                    "android.permission.SYSTEM_ALERT_WINDOW" -> ovOp.contains("allow") || permDump.contains("$perm: granted=true")
-                    "android.permission.REQUEST_INSTALL_PACKAGES" -> inOp.contains("allow") || permDump.contains("$perm: granted=true")
+                    "android.permission.SYSTEM_ALERT_WINDOW" -> hasAppOpsAllow(ovOp) || permDump.contains("$perm: granted=true")
+                    "android.permission.REQUEST_INSTALL_PACKAGES" -> hasAppOpsAllow(inOp) || permDump.contains("$perm: granted=true")
                     "android.permission.BIND_ACCESSIBILITY_SERVICE" -> enabledAcc.split(':').any { it.trim().startsWith("$pkg/") }
                     else -> permDump.contains("$perm: granted=true")
                 }
@@ -1036,6 +1034,51 @@ class OptimizerEngine(
     }
 
     companion object {
+        fun parsePsRssMap(stdout: String): Map<String, Double> {
+            val map = mutableMapOf<String, Double>()
+            for (line in stdout.lines().drop(1)) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 2) {
+                    val rssKb = parts[0].toDoubleOrNull() ?: continue
+                    val name = parts[1].substringBefore(':')
+                    if (name.contains('.') && rssKb > 1024.0) {
+                        map[name] = (map[name] ?: 0.0) + (rssKb / 1024.0)
+                    }
+                }
+            }
+            return map.mapValues { ((it.value * 10.0).roundToInt()) / 10.0 }
+        }
+
+        fun parseDumpsysMeminfoPss(stdout: String): Map<String, Double> {
+            val map = mutableMapOf<String, Double>()
+            var inPssSection = false
+            val lineRegex = Regex("""^\s*([\d,]+)\s*[Kk]:\s*([a-zA-Z0-9._-]+)""")
+            for (line in stdout.lines()) {
+                if (line.contains("Total PSS by process")) {
+                    inPssSection = true
+                    continue
+                }
+                if (inPssSection && line.isBlank() && map.isNotEmpty()) break
+                if (!inPssSection) continue
+                val m = lineRegex.find(line) ?: continue
+                val kb = m.groupValues[1].replace(",", "").toDoubleOrNull() ?: continue
+                val pkg = m.groupValues[2].substringBefore(':')
+                if (pkg.contains('.') && kb > 1024.0) {
+                    map[pkg] = (map[pkg] ?: 0.0) + (kb / 1024.0)
+                }
+            }
+            return map.mapValues { ((it.value * 10.0).roundToInt()) / 10.0 }
+        }
+
+        fun hasAppOpsAllow(raw: String): Boolean {
+            return raw.lines().any { line ->
+                val low = line.trim().lowercase()
+                !low.contains("disallow") &&
+                    !low.contains("not allowed") &&
+                    Regex("""(^|[:\s=])allow($|[\s;])""").containsMatchIn(low)
+            }
+        }
+
         fun parseSizePairStatic(raw: String, preferOverride: Boolean): Pair<Int, Int>? {
             val tag = if (preferOverride) "Override size" else "Physical size"
             val fallback = if (!preferOverride) raw.lines().firstOrNull { it.contains("x") && it.contains(":") } else null

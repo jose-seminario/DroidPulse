@@ -151,9 +151,18 @@ async fn cmd_activate_game_turbo(
     game_package: String,
     scale_percent: u32,
     pause_packages: Vec<String>,
+    allow_global_fallback: Option<bool>,
 ) -> Result<GameTurboResult, String> {
+    let allow_global = allow_global_fallback.unwrap_or(false);
     run_blocking(move || {
-        activate_game_turbo(&app, &serial, game_package, scale_percent, pause_packages)
+        activate_game_turbo(
+            &app,
+            &serial,
+            game_package,
+            scale_percent,
+            pause_packages,
+            allow_global,
+        )
     })
     .await
 }
