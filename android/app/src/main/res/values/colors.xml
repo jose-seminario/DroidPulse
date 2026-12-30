@@ -1,13 +1,21 @@
 <resources>
-    <color name="ic_launcher_background">#0A0C10</color>
-    <color name="dp_bg">#0A0C10</color>
-    <color name="dp_surface">#11151C</color>
-    <color name="dp_surface_dark">#0B0E13</color>
-    <color name="dp_border">#222834</color>
-    <color name="dp_emerald">#10B981</color>
-    <color name="dp_sky">#38BDF8</color>
-    <color name="dp_amber">#F59E0B</color>
-    <color name="dp_rose">#EF4444</color>
-    <color name="dp_text">#E6EDF3</color>
-    <color name="dp_muted">#94A3B8</color>
+    <color name="ic_launcher_background">#541122</color>
+    <color name="dp_bg">#F7F3F4</color>
+    <color name="dp_surface">#FFFFFF</color>
+    <color name="dp_surface_soft">#F1EAEC</color>
+    <color name="dp_border">#E9DFE2</color>
+    <color name="dp_wine">#7C1D35</color>
+    <color name="dp_wine_light">#A42848</color>
+    <color name="dp_wine_dark">#541122</color>
+    <color name="dp_wine_soft">#F8E9ED</color>
+    <color name="dp_obsidian">#231418</color>
+    <color name="dp_good">#1F8A5B</color>
+    <color name="dp_good_soft">#E6F5EE</color>
+    <color name="dp_amber">#B46914</color>
+    <color name="dp_amber_soft">#FDF2E4</color>
+    <color name="dp_danger">#B91C1C</color>
+    <color name="dp_danger_soft">#FDECEC</color>
+    <color name="dp_text">#1E1316</color>
+    <color name="dp_muted">#6E5A60</color>
+    <color name="dp_subtle">#9B898E</color>
 </resources>

@@ -1,9 +1,10 @@
 <resources>
-    <style name="Theme.DroidPulse" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="Theme.DroidPulse" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/dp_bg</item>
         <item name="android:statusBarColor">@color/dp_bg</item>
-        <item name="android:navigationBarColor">@color/dp_surface</item>
-        <item name="android:colorPrimary">@color/dp_emerald</item>
-        <item name="android:colorAccent">@color/dp_emerald</item>
+        <item name="android:navigationBarColor">@color/dp_bg</item>
+        <item name="android:colorPrimary">@color/dp_wine</item>
+        <item name="android:colorAccent">@color/dp_wine</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

@@ -8,9 +8,12 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -19,29 +22,32 @@ import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
- * Isolated (:crash process) error screen.
+ * Isolated (:crash process) error screen styled in warm alabaster + wine red.
  * Has ZERO dependency on Shizuku or OptimizerEngine so it can always render
  * the real reason why DroidPulse closed or failed to open.
  */
 class CrashActivity : Activity() {
 
-    private val cBg = Color.parseColor("#0A0C10")
-    private val cSurface = Color.parseColor("#11151C")
-    private val cDark = Color.parseColor("#0B0E13")
-    private val cBorder = Color.parseColor("#222834")
-    private val cEmerald = Color.parseColor("#10B981")
-    private val cAmber = Color.parseColor("#F59E0B")
-    private val cRose = Color.parseColor("#EF4444")
-    private val cSky = Color.parseColor("#38BDF8")
-    private val cText = Color.parseColor("#E6EDF3")
-    private val cMuted = Color.parseColor("#94A3B8")
+    private val cBg = Color.parseColor("#F7F3F4")
+    private val cSurface = Color.parseColor("#FFFFFF")
+    private val cSoft = Color.parseColor("#F1EAEC")
+    private val cBorder = Color.parseColor("#E9DFE2")
+    private val cWine = Color.parseColor("#7C1D35")
+    private val cWineLight = Color.parseColor("#A42848")
+    private val cWineDark = Color.parseColor("#541122")
+    private val cWineSoft = Color.parseColor("#F8E9ED")
+    private val cObsidian = Color.parseColor("#231418")
+    private val cDanger = Color.parseColor("#B91C1C")
+    private val cText = Color.parseColor("#1E1316")
+    private val cMuted = Color.parseColor("#6E5A60")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyLightSystemBars()
 
-        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "DroidPulse no pudo iniciar"
+        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Algo impidió abrir la app"
         val reason = intent?.getStringExtra(EXTRA_REASON)
-            ?: "Ocurrió un cierre inesperado en tu dispositivo. Envíanos este reporte para corregirlo."
+            ?: "Guardamos el detalle de lo que pasó para poder ayudarte rápido."
         val report = intent?.getStringExtra(EXTRA_REPORT)
             ?: DiagnosticsLog.readAndClearCrashReport(this)
             ?: DiagnosticsLog.buildReport(this, title, reason)
@@ -49,23 +55,60 @@ class CrashActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
-            setPadding(dp(16), dp(18), dp(16), dp(18))
+            setPadding(dp(18), dp(20), dp(18), dp(22))
             setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
                 val top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
                 val bottom = insets.systemWindowInsetBottom
-                v.setPadding(dp(16), top + dp(16), dp(16), bottom + dp(16))
+                v.setPadding(dp(18), top + dp(18), dp(18), bottom + dp(18))
                 insets
             }
         }
 
-        val headerCard = card(cRose).apply {
-            addView(label("DroidPulse — Reporte automático", cRose, 12f, true))
-            addView(label(title, Color.WHITE, 18f, true).apply {
-                setPadding(0, dp(4), 0, dp(6))
+        // Wine gradient hero card matching the main app style
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(cWineLight, cWineDark)
+            ).apply { cornerRadius = dp(22).toFloat() }
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            elevation = dp(4).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+
+            addView(label("DroidPulse • Aviso automático", Color.parseColor("#F6D7DF"), 12f, true))
+            addView(label(title, Color.WHITE, 20f, true).apply {
+                setPadding(0, dp(6), 0, dp(6))
             })
-            addView(label(reason, cText, 13f, false))
+            addView(label(reason, Color.parseColor("#FCECEF"), 13f, false))
+
+            val innerBar = LinearLayout(this@CrashActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = pillBg(cObsidian, cObsidian, 16)
+                setPadding(dp(14), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+
+                addView(label("Envíanos esto y lo arreglamos", Color.WHITE, 12.5f, true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(pillButton("Enviar", Color.WHITE, cWine) {
+                    shareReport(report)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36))
+                    setPadding(dp(16), 0, dp(16), 0)
+                })
+            }
+            addView(innerBar)
         }
-        root.addView(headerCard)
+        root.addView(hero)
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -74,26 +117,12 @@ class CrashActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
         }
-        actionRow.addView(button("Enviar error", cEmerald, cBg) {
-            shareReport(report)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6) }
-        })
-        actionRow.addView(button("Copiar reporte", cDark, cSky, cSky) {
+        actionRow.addView(pillButton("Copiar detalle", cWine, Color.WHITE) {
             copyReport(report)
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(8) }
         })
-        root.addView(actionRow)
-
-        val recoveryRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
-        }
-        recoveryRow.addView(button("Abrir en modo seguro", cAmber, cBg) {
+        actionRow.addView(pillButton("Abrir tranquilo", cSurface, cText, cBorder) {
             val restart = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 putExtra(MainActivity.EXTRA_SAFE_MODE, true)
@@ -105,9 +134,11 @@ class CrashActivity : Activity() {
                 Toast.makeText(this, "No se pudo reiniciar la app.", Toast.LENGTH_LONG).show()
             }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
         })
-        recoveryRow.addView(button("Ajustes batería", cDark, cText, cBorder) {
+        root.addView(actionRow)
+
+        root.addView(pillButton("Revisar ahorro de batería", cWineSoft, cWine) {
             try {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             } catch (_: Throwable) {
@@ -117,23 +148,36 @@ class CrashActivity : Activity() {
                 }
             }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            ).apply { bottomMargin = dp(14) }
         })
-        root.addView(recoveryRow)
 
-        val tipCard = card(cBorder).apply {
-            addView(label("Detalle técnico (puedes enviarlo por WhatsApp o soporte):", cMuted, 11.5f, true).apply {
-                setPadding(0, 0, 0, dp(6))
+        val detailCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillBg(cSurface, cBorder, 20)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            elevation = dp(2).toFloat()
+
+            addView(label("Resumen para soporte", cDanger, 13f, true).apply {
+                setPadding(0, 0, 0, dp(8))
             })
-            addView(TextView(this@CrashActivity).apply {
-                text = report
-                setTextColor(cText)
-                textSize = 10.5f
-                typeface = Typeface.MONOSPACE
-                setTextIsSelectable(true)
-            })
+            val codeBox = LinearLayout(this@CrashActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = pillBg(cSoft, cBorder, 14)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                addView(TextView(this@CrashActivity).apply {
+                    text = report
+                    setTextColor(cText)
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextIsSelectable(true)
+                })
+            }
+            addView(codeBox)
         }
-        root.addView(tipCard)
+        root.addView(detailCard)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(cBg)
@@ -143,14 +187,39 @@ class CrashActivity : Activity() {
         setContentView(scroll)
     }
 
+    private fun applyLightSystemBars() {
+        try {
+            window.statusBarColor = cBg
+            window.navigationBarColor = cBg
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.insetsController?.setSystemBarsAppearance(
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                var flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                if (Build.VERSION.SDK_INT >= 26) {
+                    @Suppress("DEPRECATION")
+                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                }
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = flags
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun shareReport(report: String) {
         try {
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "Error DroidPulse v${BuildConfig.VERSION_NAME}")
+                putExtra(Intent.EXTRA_SUBJECT, "Aviso DroidPulse v${BuildConfig.VERSION_NAME}")
                 putExtra(Intent.EXTRA_TEXT, report)
             }
-            startActivity(Intent.createChooser(send, "Enviar reporte de error"))
+            startActivity(Intent.createChooser(send, "Enviar detalle"))
         } catch (_: Throwable) {
             copyReport(report)
         }
@@ -160,7 +229,7 @@ class CrashActivity : Activity() {
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("DroidPulse Reporte", report))
-            Toast.makeText(this, "Reporte copiado. Pégalo y envíaselo a soporte.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Copiado. Ya puedes pegarlo y enviarlo.", Toast.LENGTH_LONG).show()
         } catch (_: Throwable) {
             Toast.makeText(this, "No se pudo copiar automáticamente.", Toast.LENGTH_LONG).show()
         }
@@ -168,23 +237,11 @@ class CrashActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
 
-    private fun box(fill: Int, stroke: Int, radius: Int = 8): GradientDrawable {
+    private fun pillBg(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
         return GradientDrawable().apply {
             setColor(fill)
-            cornerRadius = dp(radius).toFloat()
+            cornerRadius = dp(radiusDp).toFloat()
             setStroke(dp(1), stroke)
-        }
-    }
-
-    private fun card(border: Int): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = box(cSurface, border, 10)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
         }
     }
 
@@ -198,7 +255,7 @@ class CrashActivity : Activity() {
         }
     }
 
-    private fun button(
+    private fun pillButton(
         label: String,
         bgColor: Int,
         fgColor: Int,
@@ -210,9 +267,10 @@ class CrashActivity : Activity() {
             isAllCaps = false
             gravity = Gravity.CENTER
             setTextColor(fgColor)
-            textSize = 12f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
-            background = box(bgColor, strokeColor, 8)
+            stateListAnimator = null
+            background = pillBg(bgColor, strokeColor, 24)
             setOnClickListener { onClick() }
         }
     }
