@@ -2,15 +2,17 @@ package com.droidpulse.mobile
 
 import android.app.Application
 import android.content.Intent
+import android.os.Build
 import android.os.Process
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
  * Custom Application entry point installed before any Activity or Shizuku callback.
  * Captures startup crashes (including HiOS/XOS/MIUI provider or theme errors) and
- * immediately opens CrashActivity in an isolated :crash process so users always see
- * why the app failed and can send the diagnostic report with one tap.
+ * immediately opens CrashActivity in an isolated :crash process.
+ * Guards against crash loops inside the :crash process itself.
  */
 class DroidPulseApp : Application() {
 
@@ -18,9 +20,26 @@ class DroidPulseApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (isCrashProcess()) {
+            // Do NOT overwrite diagnostic logs or re-install the :crash launcher inside :crash.
+            return
+        }
         DiagnosticsLog.init(this)
         installGlobalCrashHandler()
         DiagnosticsLog.crumb("app.onCreate.done")
+    }
+
+    private fun isCrashProcess(): Boolean {
+        return try {
+            val procName = if (Build.VERSION.SDK_INT >= 28) {
+                getProcessName().orEmpty()
+            } else {
+                File("/proc/self/cmdline").readText(Charsets.UTF_8).trim('\u0000', ' ', '\n')
+            }
+            procName.endsWith(":crash")
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun installGlobalCrashHandler() {
@@ -51,10 +70,11 @@ class DroidPulseApp : Application() {
                     )
                     putExtra(CrashActivity.EXTRA_TITLE, friendlyTitle)
                     putExtra(CrashActivity.EXTRA_REASON, friendlyReason)
-                    putExtra(CrashActivity.EXTRA_REPORT, report)
+                    // Pass a safe slice via Binder; full report is always saved on disk too.
+                    putExtra(CrashActivity.EXTRA_REPORT, report.take(6500))
                 }
                 startActivity(intent)
-                Thread.sleep(250)
+                Thread.sleep(350)
                 Process.killProcess(Process.myPid())
                 exitProcess(10)
             } catch (_: Throwable) {

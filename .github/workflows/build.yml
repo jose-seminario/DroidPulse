@@ -6,6 +6,7 @@ on:
     paths-ignore:
       - "android/**"
       - ".github/workflows/build-android.yml"
+      - "update_manifest.json"
   workflow_dispatch:
 
 jobs:

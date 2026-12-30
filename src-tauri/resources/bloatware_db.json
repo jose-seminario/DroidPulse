@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "rules": [
     {
       "package": "com.miui.msa.global",
@@ -207,6 +207,186 @@
       "description": "Sincroniza notificaciones con Windows. Quítala si no la usas.",
       "est_ram_mb": 70,
       "est_storage_mb": 85
+    },
+    {
+      "package": "com.transsion.phoenix",
+      "label": "Phoenix Browser",
+      "brand": "transsion",
+      "level": "green",
+      "description": "Navegador preinstalado de Tecno/Infinix con muchos anuncios y consumo en fondo.",
+      "est_ram_mb": 115,
+      "est_storage_mb": 150
+    },
+    {
+      "package": "com.afmobi.boomplayer",
+      "label": "Boomplay (Música con anuncios)",
+      "brand": "transsion",
+      "level": "green",
+      "description": "App de música preinstalada en Tecno/Infinix con avisos frecuentes.",
+      "est_ram_mb": 80,
+      "est_storage_mb": 120
+    },
+    {
+      "package": "com.transsion.aha",
+      "label": "AHA Games",
+      "brand": "transsion",
+      "level": "green",
+      "description": "Tienda de minijuegos promocionales preinstalada en HiOS/XOS.",
+      "est_ram_mb": 65,
+      "est_storage_mb": 90
+    },
+    {
+      "package": "com.infinix.xclub",
+      "label": "XClub (Foro Infinix)",
+      "brand": "transsion",
+      "level": "green",
+      "description": "App de comunidad y promociones de Infinix que no es necesaria.",
+      "est_ram_mb": 45,
+      "est_storage_mb": 55
+    },
+    {
+      "package": "com.transsion.tecnospot",
+      "label": "Tecno Spot",
+      "brand": "transsion",
+      "level": "green",
+      "description": "App de noticias y promociones de Tecno innecesaria para usar tu celular.",
+      "est_ram_mb": 45,
+      "est_storage_mb": 50
+    },
+    {
+      "package": "com.transsion.palmstore",
+      "label": "Palm Store (Tienda alternativa)",
+      "brand": "transsion",
+      "level": "yellow",
+      "description": "Tienda alternativa de Tecno/Infinix. Puedes quitarla si solo usas Play Store.",
+      "est_ram_mb": 85,
+      "est_storage_mb": 95
+    },
+    {
+      "package": "com.rlk.weathers",
+      "label": "Clima Tecno / Infinix",
+      "brand": "transsion",
+      "level": "yellow",
+      "description": "App de clima preinstalada. Opcional si miras el clima en Google.",
+      "est_ram_mb": 35,
+      "est_storage_mb": 30
+    },
+    {
+      "package": "com.talpa.share",
+      "label": "XShare",
+      "brand": "transsion",
+      "level": "yellow",
+      "description": "App para pasar archivos entre celulares. Quítala si no la usas.",
+      "est_ram_mb": 45,
+      "est_storage_mb": 45
+    },
+    {
+      "package": "com.heytap.browser",
+      "label": "Navegador Oppo / Realme",
+      "brand": "coloros",
+      "level": "green",
+      "description": "Navegador de fábrica con noticias y anuncios constantes.",
+      "est_ram_mb": 110,
+      "est_storage_mb": 165
+    },
+    {
+      "package": "com.oppo.quicksearchbox",
+      "label": "Búsqueda rápida promocional",
+      "brand": "coloros",
+      "level": "green",
+      "description": "Barra de búsqueda extra con anuncios y uso continuo de memoria.",
+      "est_ram_mb": 60,
+      "est_storage_mb": 55
+    },
+    {
+      "package": "com.finshell.fin",
+      "label": "FinShell (App promocional)",
+      "brand": "coloros",
+      "level": "green",
+      "description": "App financiera promocional preinstalada en Realme/Oppo.",
+      "est_ram_mb": 55,
+      "est_storage_mb": 70
+    },
+    {
+      "package": "com.nearme.gamecenter",
+      "label": "Game Center promocional",
+      "brand": "coloros",
+      "level": "green",
+      "description": "Tienda extra de juegos y anuncios en Realme/Oppo.",
+      "est_ram_mb": 70,
+      "est_storage_mb": 85
+    },
+    {
+      "package": "com.heytap.music",
+      "label": "Música Oppo / Realme",
+      "brand": "coloros",
+      "level": "yellow",
+      "description": "Reproductor preinstalado. Puedes quitarlo si usas Spotify o YouTube Music.",
+      "est_ram_mb": 60,
+      "est_storage_mb": 80
+    },
+    {
+      "package": "com.heytap.themestore",
+      "label": "Tienda de Temas Oppo / Realme",
+      "brand": "coloros",
+      "level": "yellow",
+      "description": "Tienda para cambiar temas. Opcional si usas tu fondo normal.",
+      "est_ram_mb": 55,
+      "est_storage_mb": 75
+    },
+    {
+      "package": "com.vivo.browser",
+      "label": "Navegador Vivo",
+      "brand": "vivo",
+      "level": "green",
+      "description": "Navegador preinstalado de Vivo con noticias y anuncios.",
+      "est_ram_mb": 100,
+      "est_storage_mb": 150
+    },
+    {
+      "package": "com.vivo.tips",
+      "label": "Consejos Vivo",
+      "brand": "vivo",
+      "level": "green",
+      "description": "App de tutoriales que casi nadie vuelve a abrir.",
+      "est_ram_mb": 25,
+      "est_storage_mb": 25
+    },
+    {
+      "package": "com.vivo.appstore",
+      "label": "V-Appstore (Tienda Vivo)",
+      "brand": "vivo",
+      "level": "yellow",
+      "description": "Tienda alternativa de Vivo. Puedes quitarla si solo usas Play Store.",
+      "est_ram_mb": 80,
+      "est_storage_mb": 90
+    },
+    {
+      "package": "com.vivo.game",
+      "label": "Game Center Vivo",
+      "brand": "vivo",
+      "level": "yellow",
+      "description": "Centro de juegos alternativo de Vivo con notificaciones.",
+      "est_ram_mb": 65,
+      "est_storage_mb": 75
+    },
+    {
+      "package": "com.vivo.easyshare",
+      "label": "EasyShare (Vivo)",
+      "brand": "vivo",
+      "level": "yellow",
+      "description": "App para clonar o pasar archivos entre equipos. Opcional.",
+      "est_ram_mb": 45,
+      "est_storage_mb": 50
+    },
+    {
+      "package": "com.bbk.theme",
+      "label": "Temas Vivo",
+      "brand": "vivo",
+      "level": "yellow",
+      "description": "Tienda de temas de Vivo. Opcional si no cambias temas.",
+      "est_ram_mb": 50,
+      "est_storage_mb": 65
     }
   ],
   "games": [

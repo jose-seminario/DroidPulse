@@ -16,7 +16,14 @@ class SafetyAndParserTest {
         assertNotNull(Safety.assertSafeToModify("com.android.systemui", dyn))
         assertNotNull(Safety.assertSafeToModify("moe.shizuku.privileged.api", dyn))
         assertNotNull(Safety.assertSafeToModify("com.droidpulse.mobile", dyn))
+        assertNotNull(Safety.assertSafeToModify("com.sh.smart.caller", dyn))
+        assertNotNull(Safety.assertSafeToModify("com.transsion.hilauncher", dyn))
+        assertNotNull(Safety.assertSafeToModify("com.transsion.XOSLauncher", dyn))
+        assertNotNull(Safety.assertSafeToModify("com.coloros.safecenter", dyn))
+        assertNotNull(Safety.assertSafeToModify("com.bbk.launcher2", dyn))
         assertNotNull(Safety.assertSafeToModify("com.custom.launcher", dyn))
+        assertTrue("com.transsion.palmstore" in Safety.KNOWN_STORES)
+        assertTrue("com.vivo.appstore" in Safety.KNOWN_STORES)
         assertNull(Safety.assertSafeToModify("com.miui.msa.global", dyn))
     }
 
@@ -39,6 +46,9 @@ class SafetyAndParserTest {
         val capped = ShellService.capOutput(huge)
         assertTrue(capped.length <= ShellService.MAX_OUTPUT_CHARS + 64)
         assertTrue(capped.endsWith("[truncado]"))
+        val finalTrunc = ShellService.formatFinalOutput(huge, true)
+        assertFalse(finalTrunc.endsWith("[truncado]\n[truncado]"))
+        assertEquals("hola\n[truncado]", ShellService.formatFinalOutput("hola", true))
     }
 
     @Test
@@ -197,5 +207,187 @@ class SafetyAndParserTest {
             ShellService.COMMAND_TIMEOUT_SECONDS,
             ShellService.timeoutForCommand(arrayOf("settings", "get", "global", "wifi_sleep_policy"))
         )
+        assertEquals(
+            ShellService.LONG_COMMAND_TIMEOUT_SECONDS,
+            ShellService.timeoutForCommand(arrayOf("cmd", "package", "bg-dexopt-job"))
+        )
+    }
+
+    @Test
+    fun parsesApkSizesFormatsLabelsAndFiltersUnusedApps() {
+        val rawSizes = """
+            DP_SZ:com.example.heavy:204800
+            DP_SZ:com.example.small:12288
+            DP_SZ:badpkg:999
+        """.trimIndent()
+        val sizes = OptimizerEngine.parseApkSizesOutput(rawSizes)
+        assertEquals(200.0, sizes["com.example.heavy"]!!, 0.1)
+        assertEquals(12.0, sizes["com.example.small"]!!, 0.1)
+        assertFalse(sizes.containsKey("badpkg"))
+
+        assertEquals("Sin abrir registrada", OptimizerEngine.formatAgeLabel(-1))
+        assertEquals("Abierta hoy", OptimizerEngine.formatAgeLabel(0))
+        assertEquals("Hace 1 día", OptimizerEngine.formatAgeLabel(1))
+        assertEquals("Hace 45 días", OptimizerEngine.formatAgeLabel(45))
+
+        assertEquals("Tamaño no disponible", OptimizerEngine.formatSizeLabel(0.0))
+        assertEquals("180 MB", OptimizerEngine.formatSizeLabel(180.4))
+        assertEquals("1.5 GB", OptimizerEngine.formatSizeLabel(1536.0))
+
+        val items = listOf(
+            UnusedAppInfo("com.a.one", "One", 10, "Hace 10 días", 20.0, "20 MB"),
+            UnusedAppInfo("com.a.two", "Two", 45, "Hace 45 días", 80.0, "80 MB"),
+            UnusedAppInfo("com.a.three", "Three", 120, "Hace 120 días", 200.0, "200 MB"),
+            UnusedAppInfo("com.a.four", "Four", -1, "Sin abrir registrada", 50.0, "50 MB"),
+        )
+        assertEquals(4, OptimizerEngine.filterUnusedApps(items, "all").size)
+        assertEquals(2, OptimizerEngine.filterUnusedApps(items, "30").size)
+        assertEquals(1, OptimizerEngine.filterUnusedApps(items, "60").size)
+        assertEquals(1, OptimizerEngine.filterUnusedApps(items, "90").size)
+        assertEquals(1, OptimizerEngine.filterUnusedApps(items, "never").size)
+    }
+
+    @Test
+    fun parsesWakeupsVirtualRamAndAuditsDeveloperSettings() {
+        val alarmDump = """
+            u0a142:com.facebook.katana +1m20s running, 14 wakeups:
+            *alarm*:com.facebook.katana.SYNC
+            1000:android +2m00s running, 99 wakeups:
+            u0a155:com.zhiliaoapp.musically +10s running, 5 wakeups:
+        """.trimIndent()
+        val wakeups = OptimizerEngine.parseWakeupAlarms(alarmDump)
+        assertTrue(wakeups.isNotEmpty())
+        assertEquals("com.facebook.katana", wakeups.first().pkg)
+        assertEquals(14, wakeups.first().count)
+        assertEquals(5, wakeups.first { it.pkg == "com.zhiliaoapp.musically" }.count)
+
+        assertTrue(OptimizerEngine.isVirtualRamExcessive(4096.0, 3072.0))
+        assertFalse(OptimizerEngine.isVirtualRamExcessive(4096.0, 2048.0))
+        assertFalse(OptimizerEngine.isVirtualRamExcessive(8192.0, 6144.0))
+
+        val issues = OptimizerEngine.evaluateAuditIssues(
+            forceMsaa = "1",
+            alwaysFinishActivities = "1",
+            animWindow = "1.5",
+            animTransition = "1.0",
+            animAnimator = "1.0",
+            maxCachedProcesses = "1",
+            maxPhantomProcesses = "16",
+            logBufferSize = "8M",
+            ramTotalMb = 4096.0,
+            swapTotalMb = 3072.0,
+        )
+        val ids = issues.map { it.id }.toSet()
+        assertTrue("msaa" in ids)
+        assertTrue("always_finish" in ids)
+        assertTrue("slow_animations" in ids)
+        assertTrue("low_cached_limit" in ids)
+        assertTrue("low_phantom" in ids)
+        assertTrue("log_buffer" in ids)
+        assertTrue("virtual_ram" in ids)
+
+        val clean = OptimizerEngine.evaluateAuditIssues(
+            forceMsaa = "false",
+            alwaysFinishActivities = "0",
+            animWindow = "0.5",
+            animTransition = "0.5",
+            animAnimator = "0.5",
+            maxCachedProcesses = "16",
+            maxPhantomProcesses = "32",
+            logBufferSize = "256K",
+            ramTotalMb = 4096.0,
+            swapTotalMb = 1500.0,
+        )
+        assertTrue(clean.isEmpty())
+    }
+
+    @Test
+    fun parsesLowEndTweaksAndMapsRefreshRates() {
+        assertEquals("60.0" to "60.0", OptimizerEngine.refreshRateValuesForPreset("60"))
+        assertEquals("90.0" to "60.0", OptimizerEngine.refreshRateValuesForPreset("90"))
+        assertEquals(null to null, OptimizerEngine.refreshRateValuesForPreset("auto"))
+
+        val status = OptimizerEngine.parseLowEndTweaksStatus(
+            blurs = "1",
+            wifiScan = "0",
+            bleScan = "0",
+            mobileAlways = "0",
+            peakHz = "60.0",
+            stayAwake = "3",
+            autoDnd = true,
+            fixedBrightness = true,
+        )
+        assertTrue(status.blursDisabled)
+        assertTrue(status.hiddenScansOff)
+        assertTrue(status.mobileDataAlwaysOnOff)
+        assertEquals("60", status.peakRefreshRate)
+        assertTrue(status.stayAwakeCharging)
+        assertTrue(status.autoDndInGame)
+        assertTrue(status.fixedBrightnessInGame)
+
+        assertEquals(
+            ShellService.LONG_COMMAND_TIMEOUT_SECONDS,
+            ShellService.timeoutForCommand(arrayOf("sm", "fstrim"))
+        )
+    }
+
+    @Test
+    fun diagnosesLagCausesAndFormatsComparisonDeltas() {
+        assertEquals(120, UpdateManager.versionNameToCode("1.2.0"))
+
+        val causes = ProfileManager.diagnoseLagCause(
+            ramTotalMb = 4096.0,
+            ramAvailableMb = 650.0,
+            storageTotalGb = 64.0,
+            storageFreeGb = 5.0,
+            tempC = 42.1,
+            jitterMs = 24.5,
+        )
+        assertEquals(4, causes.size)
+        assertTrue(causes.any { it.title.contains("RAM") })
+        assertTrue(causes.any { it.title.contains("espacio") })
+        assertTrue(causes.any { it.title.contains("caliente") })
+        assertTrue(causes.any { it.title.contains("saltos") })
+
+        val healthy = ProfileManager.diagnoseLagCause(
+            ramTotalMb = 6144.0,
+            ramAvailableMb = 3000.0,
+            storageTotalGb = 128.0,
+            storageFreeGb = 60.0,
+            tempC = 34.0,
+            jitterMs = 3.0,
+        )
+        assertEquals(1, healthy.size)
+        assertEquals("good", healthy.first().severity)
+
+        val before = PerfSnapshot(ramAvailableMb = 1200.0, avgPingMs = 68.0, jitterMs = 19.0, tempC = 40.0, timestampMs = 1L)
+        val after = PerfSnapshot(ramAvailableMb = 1620.0, avgPingMs = 42.0, jitterMs = 5.0, tempC = 37.5, timestampMs = 2L)
+        val summary = ProfileManager.formatComparisonDelta(before, after)
+        assertTrue(summary.contains("+420 MB libres"))
+        assertTrue(summary.contains("-26.0 ms"))
+        assertTrue(summary.contains("-14.0 ms"))
+        assertTrue(summary.contains("-2.5 °C"))
+    }
+
+    @Test
+    fun parsesUsageStatsQuotedAndEpochAndChecksVersionAndHosts() {
+        val dump = """
+            package=com.old.quoted time="2025-11-10 10:00:00" lastTimeUsed="2025-11-10 10:00:00"
+            package=com.new.epoch time=1767000000000 lastTimeUsed=1767000000000
+            package=com.never.used lastTimeUsed="1969-12-31 19:00:00"
+        """.trimIndent()
+        val parsed = OptimizerEngine.parseUsageStatsLastUsed(dump)
+        assertTrue(parsed.containsKey("com.old.quoted"))
+        assertTrue(parsed.containsKey("com.new.epoch"))
+        assertFalse(parsed.containsKey("com.never.used"))
+        assertEquals(1767000000000L, parsed["com.new.epoch"])
+
+        assertTrue(UpdateManager.isRulesVersionNewer("2026.12.2", "2026.12.1"))
+        assertTrue(UpdateManager.isRulesVersionNewer("2027.1.0", "2026.12.9"))
+        assertFalse(UpdateManager.isRulesVersionNewer("2026.12.2", "2026.12.2"))
+        assertFalse(UpdateManager.isRulesVersionNewer("2026.12.1", "2026.12.2"))
+
+        assertTrue(UpdateManager.isSafeHttpsUrl("https://raw.githubusercontent.com/jose-seminario/DroidPulse/main/update_manifest.json"))
+        assertFalse(UpdateManager.isSafeHttpsUrl("https://evil.example/fake.apk"))
     }
 }

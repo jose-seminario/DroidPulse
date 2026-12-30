@@ -190,6 +190,10 @@ class ShizukuShell(private val context: Context) {
         var callbackError: String? = null
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                if (connection !== this) {
+                    latch.countDown()
+                    return
+                }
                 try {
                     if (binder != null && binder.isBinderAlive) {
                         service = IShellService.Stub.asInterface(binder)
@@ -209,11 +213,16 @@ class ShizukuShell(private val context: Context) {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                if (connection !== this) return
                 DiagnosticsLog.crumb("shizuku.serviceDisconnected")
                 service = null
             }
 
             override fun onBindingDied(name: ComponentName?) {
+                if (connection !== this) {
+                    latch.countDown()
+                    return
+                }
                 DiagnosticsLog.crumb("shizuku.bindingDied")
                 service = null
                 callbackError = "Binding muerto (el sistema cerró el proceso auxiliar)"
@@ -221,6 +230,10 @@ class ShizukuShell(private val context: Context) {
             }
 
             override fun onNullBinding(name: ComponentName?) {
+                if (connection !== this) {
+                    latch.countDown()
+                    return
+                }
                 DiagnosticsLog.crumb("shizuku.nullBinding")
                 service = null
                 callbackError = "NullBinding (el fabricante bloqueó el servicio auxiliar)"

@@ -1,17 +1,18 @@
 {
-  "latestVersion": "1.1.6",
-  "versionCode": 116,
+  "latestVersion": "1.2.0",
+  "versionCode": 120,
   "minSupportedVersionCode": 100,
   "rolloutPercent": 100,
   "criticalUpdate": false,
-  "apkUrl": "https://github.com/jose-seminario/DroidPulse/releases/latest/download/DroidPulseAndroid.apk",
+  "apkUrl": "https://github.com/jose-seminario/DroidPulse/releases/latest/download/DroidPulse-Android.apk",
   "releasePageUrl": "https://github.com/jose-seminario/DroidPulse/releases/latest",
   "rulesUrl": "https://raw.githubusercontent.com/jose-seminario/DroidPulse/main/src-tauri/resources/bloatware_db.json",
   "changelog": [
-    "Compatibilidad mejorada para Tecno, Infinix e Itel (HiOS / XOS) frente a ahorro de batería y timeouts.",
-    "Pantalla automática de error en proceso aislado con botón Enviar reporte / Copiar / Modo seguro.",
-    "Actualizaciones progresivas por Internet y sincronización en caliente del catálogo de bloatware.",
-    "Interfaz más intuitiva: checklist de 3 pasos, barras de progreso, tarjeta de acción recomendada y buscador en Semáforo."
+    "Nuevo diseño limpio en tonos rojo vino con barra inferior flotante, iconos vectoriales y palabras amigables.",
+    "Nuevo apartado 'Impulsa tu juego' para pausar lo pesado, priorizar tu juego y abrirlo en 1 toque.",
+    "Perfiles rápidos Diario / Gamer / Batería, memoria de ajustes por juego y comparativa Antes vs Después.",
+    "Catálogo ampliado para Tecno (HiOS), Infinix (XOS), Realme/Oppo y Vivo, más apps sin uso con tamaño y filtros.",
+    "Control de segundo plano por app, límite de apps en memoria, revisor de ajustes malos y mejoras reales para gama baja."
   ],
   "disabledFeatures": []
 }

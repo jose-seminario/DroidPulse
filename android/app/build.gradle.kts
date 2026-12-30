@@ -11,8 +11,8 @@ android {
         applicationId = "com.droidpulse.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 116
-        versionName = "1.1.6"
+        versionCode = 120
+        versionName = "1.2.0"
     }
 
     buildTypes {

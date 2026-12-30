@@ -47,8 +47,10 @@ class UpdateManager(private val context: Context) {
     }
 
     fun isFeatureDisabled(feature: String): Boolean {
+        val f = feature.trim()
+        if (f.isEmpty()) return false
         val raw = prefs.getString(KEY_DISABLED_FEATURES, "").orEmpty()
-        return raw.split(',').map { it.trim() }.contains(feature)
+        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.contains(f)
     }
 
     fun checkForUpdates(force: Boolean = false): UpdateCheckResult {
@@ -119,21 +121,43 @@ class UpdateManager(private val context: Context) {
     }
 
     fun validateAndSaveRules(rawJson: String): String? {
-        val version = validateRulesJson(rawJson) ?: return null
+        val remoteVersion = validateRulesJson(rawJson) ?: return null
         return try {
             val target = File(context.filesDir, RULES_CACHE_FILE)
             val tmp = File(context.filesDir, "$RULES_CACHE_FILE.tmp")
-            val currentCached = readCachedRulesVersion()
-            if (currentCached == version) return null
+            val activeVersion = currentActiveRulesVersion()
+            if (activeVersion != null && !isRulesVersionNewer(remoteVersion, activeVersion)) {
+                return null
+            }
             tmp.writeText(rawJson, Charsets.UTF_8)
             if (target.exists()) target.delete()
-            if (tmp.renameTo(target)) version else {
+            if (tmp.renameTo(target)) remoteVersion else {
                 target.writeText(rawJson, Charsets.UTF_8)
                 tmp.delete()
-                version
+                remoteVersion
             }
         } catch (t: Throwable) {
             DiagnosticsLog.recordError("update.rules.save", "${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
+
+    private fun currentActiveRulesVersion(): String? {
+        val cached = readCachedRulesVersion()
+        val bundled = readBundledRulesVersion()
+        return when {
+            cached == null -> bundled
+            bundled == null -> cached
+            isRulesVersionNewer(cached, bundled) -> cached
+            else -> bundled
+        }
+    }
+
+    private fun readBundledRulesVersion(): String? {
+        return try {
+            val raw = context.assets.open(RULES_CACHE_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            JSONObject(raw).optString("version", "").takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
             null
         }
     }
@@ -208,8 +232,34 @@ class UpdateManager(private val context: Context) {
         const val DEFAULT_RELEASE_PAGE =
             "https://github.com/jose-seminario/DroidPulse/releases/latest"
 
+        private val ALLOWED_HOSTS = setOf(
+            "raw.githubusercontent.com",
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+        )
+
         fun isSafeHttpsUrl(raw: String): Boolean {
-            return raw.startsWith("https://") && !raw.contains(' ') && raw.length <= 512
+            if (!raw.startsWith("https://") || raw.contains(' ') || raw.length > 512) return false
+            return try {
+                val host = URL(raw).host.lowercase()
+                host in ALLOWED_HOSTS
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /** Returns true iff dotted numeric version `candidate` (e.g. 2026.12.2) is strictly newer than `current`. */
+        fun isRulesVersionNewer(candidate: String, current: String): Boolean {
+            val a = candidate.trim().removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+            val b = current.trim().removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+            val maxLen = maxOf(a.size, b.size)
+            for (i in 0 until maxLen) {
+                val av = a.getOrElse(i) { 0 }
+                val bv = b.getOrElse(i) { 0 }
+                if (av != bv) return av > bv
+            }
+            return false
         }
 
         fun parseManifest(rawJson: String): UpdateManifest? {

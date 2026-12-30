@@ -43,13 +43,12 @@ class CrashActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyLightSystemBars()
 
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Algo impidió abrir la app"
         val reason = intent?.getStringExtra(EXTRA_REASON)
             ?: "Guardamos el detalle de lo que pasó para poder ayudarte rápido."
-        val report = intent?.getStringExtra(EXTRA_REPORT)
-            ?: DiagnosticsLog.readAndClearCrashReport(this)
+        val report = DiagnosticsLog.readAndClearCrashReport(this)
+            ?: intent?.getStringExtra(EXTRA_REPORT)
             ?: DiagnosticsLog.buildReport(this, title, reason)
 
         val root = LinearLayout(this).apply {
@@ -61,7 +60,11 @@ class CrashActivity : Activity() {
                 val top = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
                 val bottom = insets.systemWindowInsetBottom
-                v.setPadding(dp(18), top + dp(18), dp(18), bottom + dp(18))
+                @Suppress("DEPRECATION")
+                val left = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                val right = insets.systemWindowInsetRight
+                v.setPadding(left + dp(18), top + dp(18), right + dp(18), bottom + dp(18))
                 insets
             }
         }
@@ -185,6 +188,7 @@ class CrashActivity : Activity() {
             addView(root)
         }
         setContentView(scroll)
+        applyLightSystemBars()
     }
 
     private fun applyLightSystemBars() {

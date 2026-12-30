@@ -98,11 +98,7 @@ class ShellService() : IShellService.Stub() {
             outThread.join(3000)
             errThread.join(3000)
 
-            val finalOut = if (stdoutTruncated) {
-                capOutput(stdoutBuf.toString()) + "\n[truncado]"
-            } else {
-                capOutput(stdoutBuf.toString())
-            }
+            val finalOut = formatFinalOutput(stdoutBuf.toString(), stdoutTruncated)
             val finalErr = if (stderrTruncated) {
                 stderrBuf.toString().take(MAX_ERR_CHARS) + "\n[truncado]"
             } else {
@@ -147,6 +143,9 @@ class ShellService() : IShellService.Stub() {
             val joined = cmd.joinToString(" ").lowercase()
             return if (
                 joined.contains("compile") ||
+                joined.contains("bg-dexopt-job") ||
+                joined.contains("fstrim") ||
+                joined.contains("du -sk") ||
                 joined.contains("ping") ||
                 joined.contains("usagestats") ||
                 joined.contains("trim-caches") ||
@@ -165,6 +164,15 @@ class ShellService() : IShellService.Stub() {
                 trimmed
             } else {
                 trimmed.substring(0, MAX_OUTPUT_CHARS) + "\n[truncado]"
+            }
+        }
+
+        fun formatFinalOutput(raw: String, streamTruncated: Boolean): String {
+            val base = capOutput(raw)
+            return if (streamTruncated && !base.endsWith("[truncado]")) {
+                "$base\n[truncado]"
+            } else {
+                base
             }
         }
     }

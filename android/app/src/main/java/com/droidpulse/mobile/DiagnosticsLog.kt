@@ -24,6 +24,7 @@ object DiagnosticsLog {
     const val CRASH_FILE_NAME = "last_crash.txt"
 
     private val lock = Any()
+    private val fileLock = Any()
     private val breadcrumbs = ArrayDeque<String>()
 
     @Volatile
@@ -230,10 +231,12 @@ object DiagnosticsLog {
 
     private fun persistBreadcrumbs() {
         val ctx = appContext ?: return
-        try {
-            val snapshot = synchronized(lock) { breadcrumbs.joinToString("\n") }
-            File(ctx.filesDir, LOG_FILE_NAME).writeText(snapshot, Charsets.UTF_8)
-        } catch (_: Throwable) {
+        val snapshot = synchronized(lock) { breadcrumbs.joinToString("\n") }
+        synchronized(fileLock) {
+            try {
+                File(ctx.filesDir, LOG_FILE_NAME).writeText(snapshot, Charsets.UTF_8)
+            } catch (_: Throwable) {
+            }
         }
     }
 
