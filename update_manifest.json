@@ -4,7 +4,7 @@
   "minSupportedVersionCode": 100,
   "rolloutPercent": 100,
   "criticalUpdate": false,
-  "apkUrl": "https://github.com/jose-seminario/DroidPulse/releases/latest/download/DroidPulse-Android.apk",
+  "apkUrl": "https://github.com/jose-seminario/DroidPulse/releases/latest/download/DroidPulseAndroid.apk",
   "releasePageUrl": "https://github.com/jose-seminario/DroidPulse/releases/latest",
   "rulesUrl": "https://raw.githubusercontent.com/jose-seminario/DroidPulse/main/src-tauri/resources/bloatware_db.json",
   "changelog": [
