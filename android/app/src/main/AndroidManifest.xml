@@ -9,6 +9,7 @@
     </queries>
 
     <application
+        android:name=".DroidPulseApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="DroidPulse"
@@ -26,6 +27,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Isolated crash recovery screen: works even if MainActivity or Shizuku fails to load -->
+        <activity
+            android:name=".CrashActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:process=":crash"
+            android:taskAffinity=""
+            android:theme="@style/Theme.DroidPulse" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

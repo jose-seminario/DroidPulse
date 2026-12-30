@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -14,12 +15,15 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -35,22 +39,28 @@ class MainActivity : Activity() {
 
     private val REQ_SHIZUKU = 4201
     private val bg = Executors.newSingleThreadExecutor()
+    private val netBg = Executors.newSingleThreadExecutor()
 
     private lateinit var shell: ShizukuShell
     private lateinit var engine: OptimizerEngine
+    private lateinit var updater: UpdateManager
 
+    private var mainScroll: ScrollView? = null
     private var contentContainer: LinearLayout? = null
     private var statusDot: View? = null
     private var statusText: TextView? = null
     private var loadingBar: ProgressBar? = null
+    private var loadingStatusText: TextView? = null
     private val tabButtons = mutableMapOf<String, TextView>()
 
     @Volatile
     private var uiReady = false
     private var listenersRegistered = false
+    private var safeMode = false
 
     @Volatile private var activeTab = "radio"
     @Volatile private var busy = false
+    @Volatile private var progressMessage: String = ""
     @Volatile private var lastReport: Radiography? = null
     @Volatile private var lastUnused: List<Pair<String, String>> = emptyList()
     @Volatile private var lastFindings: List<SecurityFinding> = emptyList()
@@ -59,6 +69,11 @@ class MainActivity : Activity() {
     @Volatile private var xiaomiSecMissing = false
     @Volatile private var displayOverrideActive = false
     @Volatile private var activeTurboBackup: BackupSnapshot? = null
+    @Volatile private var pendingUpdate: UpdateManifest? = null
+    @Volatile private var dismissUpdateBanner = false
+    @Volatile private var dismissBatteryBanner = false
+    @Volatile private var checkingUpdates = false
+    @Volatile private var cleanerQuery: String = ""
     private val selectedYellow = mutableSetOf<String>()
     @Volatile private var selectedGamePkg: String = ""
     @Volatile private var selectedScalePct: Int = 75
@@ -109,19 +124,14 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        installCrashRecorder()
+        DiagnosticsLog.crumb("main.onCreate.start")
+        safeMode = intent?.getBooleanExtra(EXTRA_SAFE_MODE, false) == true
         try {
             shell = ShizukuShell(this)
             engine = OptimizerEngine(this, shell)
+            updater = UpdateManager(this)
             activeTurboBackup = engine.loadActiveTurboSnapshot()
-
-            val b = (Build.BRAND ?: "").lowercase()
-            selectedBrandGuide = when {
-                b.contains("samsung") -> "samsung"
-                b.contains("motorola") || b.contains("moto") -> "motorola"
-                b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") -> "xiaomi"
-                else -> "generic"
-            }
+            selectedBrandGuide = engine.oemFamily().guideId
 
             // CRITICAL: Build all views BEFORE registering sticky Shizuku listeners,
             // because addBinderReceivedListenerSticky invokes binderListener synchronously
@@ -134,11 +144,20 @@ class MainActivity : Activity() {
             checkAndShowPreviousCrash()
             registerShizukuListenersSafely()
 
-            if (shell.status() == ShizukuStatus.READY && lastReport == null && !busy) {
-                refreshAll()
+            if (!safeMode) {
+                checkUpdatesAsync(force = false)
+                if (shell.status() == ShizukuStatus.READY && lastReport == null && !busy) {
+                    refreshAll()
+                }
+            } else {
+                DiagnosticsLog.crumb("main.safeMode.active")
             }
+            DiagnosticsLog.crumb("main.onCreate.done", "oem=${engine.oemFamily().name} safeMode=$safeMode")
         } catch (t: Throwable) {
-            showFatalFallback(t)
+            val (title, reason) = Diagnostics.classifyCrashReason("${t.javaClass.name}: ${t.message}", Diagnostics.detectOem())
+            val report = DiagnosticsLog.buildReport(this, title, reason, t)
+            DiagnosticsLog.saveCrashReport(this, report)
+            showFatalFallback(t, report)
         }
     }
 
@@ -190,6 +209,10 @@ class MainActivity : Activity() {
             bg.shutdownNow()
         } catch (_: Throwable) {
         }
+        try {
+            netBg.shutdownNow()
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
     }
 
@@ -214,37 +237,108 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showFatalFallback(t: Throwable) {
+    private fun showFatalFallback(t: Throwable, prebuiltReport: String? = null) {
         try {
-            val detail = "${t.javaClass.name}: ${t.message}\n${t.stackTrace.take(12).joinToString("\n")}"
+            val detail = prebuiltReport
+                ?: DiagnosticsLog.buildReport(
+                    context = this,
+                    title = "DroidPulse — Error al iniciar",
+                    reason = "Se evitó un cierre inesperado en tu dispositivo.",
+                    throwable = t,
+                )
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(cBg)
                 setPadding(dp(18), dp(24), dp(18), dp(24))
-                fitsSystemWindows = true
+                setOnApplyWindowInsetsListener { v, insets ->
+                    v.setPadding(dp(18), insets.systemWindowInsetTop + dp(18), dp(18), insets.systemWindowInsetBottom + dp(18))
+                    insets
+                }
             }
             box.addView(sectionTitle("DroidPulse — Diagnóstico de inicio", cAmber))
-            box.addView(bodyText("Se evitó un cierre inesperado en tu sistema. Copia este detalle para soporte:"))
+            box.addView(bodyText("Se evitó un cierre inesperado en tu sistema. Envía o copia este reporte para ayudarte a solucionarlo:"))
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(10), 0, dp(8))
+            }
+            btnRow.addView(makeButton("Enviar error", cEmerald, cBg) {
+                shareTextReport("Error DroidPulse v${BuildConfig.VERSION_NAME}", detail)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
+            })
+            btnRow.addView(makeButton("Copiar detalle", cDark, cSky, cSky) {
+                copyTextReport(detail)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+            })
+            box.addView(btnRow)
             box.addView(TextView(this).apply {
                 text = detail
                 setTextColor(cText)
                 textSize = 11f
                 typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true)
                 setPadding(0, dp(10), 0, dp(12))
-            })
-            box.addView(makeButton("Copiar detalle", cEmerald, cBg) {
-                try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("DroidPulse Error", detail))
-                    toast("Copiado al portapapeles.")
-                } catch (_: Throwable) {
-                }
             })
             setContentView(ScrollView(this).apply {
                 setBackgroundColor(cBg)
                 addView(box)
             })
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun shareTextReport(subject: String, text: String) {
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(send, "Enviar reporte de diagnóstico"))
+        } catch (_: Throwable) {
+            copyTextReport(text)
+        }
+    }
+
+    private fun copyTextReport(text: String) {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("DroidPulse Reporte", text))
+            toast("Reporte copiado al portapapeles.")
+        } catch (_: Throwable) {
+            toast("No se pudo copiar automáticamente.")
+        }
+    }
+
+    private fun sendCurrentDiagnosticReport(reason: String = "Reporte manual desde la app") {
+        val report = DiagnosticsLog.buildReport(
+            context = this,
+            title = "Diagnóstico DroidPulse",
+            reason = reason,
+            extraDetail = "Tab=$activeTab safeMode=$safeMode hasReport=${lastReport != null}",
+        )
+        shareTextReport("Diagnóstico DroidPulse v${BuildConfig.VERSION_NAME}", report)
+    }
+
+    private fun openBatterySettings() {
+        val opened = try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        if (!opened) openAppDetailsSettings()
+    }
+
+    private fun openAppDetailsSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            safeStartActivity(Intent(Settings.ACTION_SETTINGS), "Abre Ajustes → Aplicaciones → DroidPulse → Batería.")
         }
     }
 
@@ -262,7 +356,12 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
-            fitsSystemWindows = true
+            setOnApplyWindowInsetsListener { v, insets ->
+                val top = insets.systemWindowInsetTop
+                val bottom = insets.systemWindowInsetBottom
+                v.setPadding(0, top, 0, bottom)
+                insets
+            }
         }
 
         // Top Bar
@@ -324,15 +423,31 @@ class MainActivity : Activity() {
             isIndeterminate = true
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3))
+            if (Build.VERSION.SDK_INT >= 21) {
+                indeterminateTintList = ColorStateList.valueOf(cEmerald)
+            }
         }
         loadingBar = bar
         root.addView(bar)
+
+        val lText = TextView(this).apply {
+            text = ""
+            setTextColor(cSky)
+            textSize = 11.5f
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#0D131D"))
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            visibility = View.GONE
+        }
+        loadingStatusText = lText
+        root.addView(lText)
 
         // Scrollable Body
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
         }
+        mainScroll = scroll
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(20))
@@ -396,39 +511,67 @@ class MainActivity : Activity() {
         statusText?.text = label
     }
 
-    private fun installCrashRecorder() {
-        val prev = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            try {
-                val report = buildString {
-                    append("${throwable.javaClass.name}: ${throwable.message}\n")
-                    append("Device: ${Build.BRAND} ${Build.MODEL} • Android ${Build.VERSION.RELEASE}\n")
-                    append(throwable.stackTrace.take(15).joinToString("\n"))
-                }
-                java.io.File(filesDir, "last_crash.txt").writeText(report)
-            } catch (_: Throwable) {
+    private fun setProgressText(msg: String) {
+        progressMessage = msg
+        runOnUiThread {
+            if (!isAlive()) return@runOnUiThread
+            loadingStatusText?.apply {
+                text = msg
+                visibility = if (busy && msg.isNotBlank()) View.VISIBLE else View.GONE
             }
-            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun checkUpdatesAsync(force: Boolean) {
+        if (checkingUpdates) return
+        if (!force && !updater.shouldAutoCheck()) return
+        checkingUpdates = true
+        if (force) toast("Buscando actualizaciones y reglas nuevas...")
+        try {
+            netBg.execute {
+                try {
+                    val res = updater.checkForUpdates(force)
+                    safeUi {
+                        if (res.rulesUpdatedTo != null) {
+                            toast("Catálogo de bloatware actualizado a v${res.rulesUpdatedTo}.")
+                            if (shell.status() == ShizukuStatus.READY && !busy) {
+                                refreshAll()
+                            }
+                        }
+                        if (res.updateAvailable && res.manifest != null) {
+                            pendingUpdate = res.manifest
+                            dismissUpdateBanner = false
+                            render()
+                        } else if (force) {
+                            if (res.error != null) {
+                                toast(res.error)
+                            } else if (res.rulesUpdatedTo == null) {
+                                toast("Ya tienes la última versión (v${BuildConfig.VERSION_NAME}).")
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    DiagnosticsLog.recordError("update.async", "${t.javaClass.simpleName}: ${t.message}")
+                    if (force) safeUi { toast("No se pudo comprobar actualizaciones: ${t.message}") }
+                } finally {
+                    checkingUpdates = false
+                }
+            }
+        } catch (_: Throwable) {
+            checkingUpdates = false
         }
     }
 
     private fun checkAndShowPreviousCrash() {
         try {
-            val file = java.io.File(filesDir, "last_crash.txt")
-            if (!file.exists()) return
-            val detail = file.readText().take(2000)
-            file.delete()
+            val detail = DiagnosticsLog.readAndClearCrashReport(this) ?: return
             newDialogBuilder()
                 .setTitle("Se detectó un cierre anterior")
-                .setMessage("La última vez la app se cerró inesperadamente. Copia este detalle si quieres reportarlo:\n\n$detail")
-                .setPositiveButton("Copiar detalle") { _, _ ->
-                    try {
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("DroidPulse Crash", detail))
-                        toast("Detalle copiado al portapapeles.")
-                    } catch (_: Throwable) {
-                    }
+                .setMessage("La última vez la app se cerró inesperadamente. Puedes enviarnos el reporte para corregirlo:\n\n${detail.take(900)}")
+                .setPositiveButton("Enviar reporte") { _, _ ->
+                    shareTextReport("Crash DroidPulse v${BuildConfig.VERSION_NAME}", detail)
                 }
+                .setNeutralButton("Copiar") { _, _ -> copyTextReport(detail) }
                 .setNegativeButton("Cerrar", null)
                 .show()
         } catch (_: Throwable) {
@@ -438,6 +581,9 @@ class MainActivity : Activity() {
     private fun runDiagnosticAction(action: DiagnosticAction) {
         when (action) {
             DiagnosticAction.OPEN_DEV_SETTINGS -> openDevSettings()
+            DiagnosticAction.OPEN_BATTERY_SETTINGS -> openBatterySettings()
+            DiagnosticAction.OPEN_APP_DETAILS -> openAppDetailsSettings()
+            DiagnosticAction.SHARE_REPORT -> sendCurrentDiagnosticReport("Reporte enviado desde aviso de error")
             DiagnosticAction.OPEN_SHIZUKU -> {
                 val launch = try {
                     packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
@@ -477,9 +623,27 @@ class MainActivity : Activity() {
                 .setMessage(issue.message)
             if (issue.action != DiagnosticAction.NONE && !issue.actionLabel.isNullOrBlank()) {
                 builder.setPositiveButton(issue.actionLabel) { _, _ -> runDiagnosticAction(issue.action) }
+                builder.setNeutralButton("Enviar error") { _, _ ->
+                    val report = DiagnosticsLog.buildReport(
+                        context = this,
+                        title = issue.title,
+                        reason = issue.message,
+                        extraDetail = issue.detailCode,
+                    )
+                    shareTextReport("Reporte DroidPulse v${BuildConfig.VERSION_NAME}", report)
+                }
                 builder.setNegativeButton("Cerrar", null)
             } else {
                 builder.setPositiveButton("Entendido", null)
+                builder.setNeutralButton("Enviar error") { _, _ ->
+                    val report = DiagnosticsLog.buildReport(
+                        context = this,
+                        title = issue.title,
+                        reason = issue.message,
+                        extraDetail = issue.detailCode,
+                    )
+                    shareTextReport("Reporte DroidPulse v${BuildConfig.VERSION_NAME}", report)
+                }
             }
             builder.show()
         } catch (_: Throwable) {
@@ -488,12 +652,13 @@ class MainActivity : Activity() {
     }
 
     private fun showErrorOrPopup(raw: String) {
-        val isXiaomi = try {
-            engine.isXiaomiDevice()
+        DiagnosticsLog.recordError("ui", raw)
+        val oem = try {
+            engine.oemFamily()
         } catch (_: Throwable) {
-            false
+            Diagnostics.detectOem()
         }
-        val issue = Diagnostics.classifyShellError(raw, isXiaomi)
+        val issue = Diagnostics.classifyShellErrorForOem(raw, oem)
         if (issue != null) {
             showIssuePopup(issue)
         } else if (raw.isNotBlank()) {
@@ -501,12 +666,13 @@ class MainActivity : Activity() {
                 DiagnosticIssue(
                     title = "No se pudo completar",
                     message = raw.take(600),
+                    detailCode = raw.take(600),
                 )
             )
         }
     }
 
-    private fun runTask(task: () -> Unit) {
+    private fun runTask(initialStatus: String = "Procesando...", task: () -> Unit) {
         if (busy) return
         val st = shell.status()
         if (st != ShizukuStatus.READY) {
@@ -516,19 +682,27 @@ class MainActivity : Activity() {
             return
         }
         busy = true
+        progressMessage = initialStatus
         loadingBar?.visibility = View.VISIBLE
+        loadingStatusText?.apply {
+            text = initialStatus
+            visibility = View.VISIBLE
+        }
         try {
             bg.execute {
                 try {
                     task()
                 } catch (t: Throwable) {
+                    DiagnosticsLog.recordError("task", "${t.javaClass.simpleName}: ${t.message}")
                     safeUi { showErrorOrPopup(t.message ?: t.javaClass.simpleName) }
                 } finally {
                     runOnUiThread {
                         busy = false
+                        progressMessage = ""
                         if (!isAlive()) return@runOnUiThread
                         try {
                             loadingBar?.visibility = View.GONE
+                            loadingStatusText?.visibility = View.GONE
                             updateStatusBar()
                             render()
                         } catch (_: Throwable) {
@@ -539,17 +713,19 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             busy = false
             loadingBar?.visibility = View.GONE
+            loadingStatusText?.visibility = View.GONE
             showErrorOrPopup(t.message ?: "No se pudo iniciar la tarea.")
         }
     }
 
     private fun refreshAll() {
-        runTask {
+        runTask("Conectando con Shizuku...") {
             if (!shell.ensureBound()) {
-                safeUi { showIssuePopup(Diagnostics.forBindFailed(engine.isXiaomiDevice())) }
+                safeUi { showIssuePopup(Diagnostics.forBindFailed(engine.oemFamily(), shell.lastBindError)) }
                 return@runTask
             }
-            val rep = engine.generateRadiography()
+            val rep = engine.generateRadiography { step -> setProgressText(step) }
+            setProgressText("Verificando red y permisos...")
             val net = engine.getNetworkStatus()
             xiaomiSecMissing = engine.checkXiaomiSecurityMissing()
             displayOverrideActive = engine.hasDisplayOverrideActive()
@@ -566,6 +742,40 @@ class MainActivity : Activity() {
 
     private fun brandGuideSteps(brandId: String): Triple<String, List<String>, String> {
         return when (brandId) {
+            "transsion" -> Triple(
+                "Tecno / Infinix / Itel (HiOS / XOS)",
+                listOf(
+                    "1. Abre Ajustes → Mi teléfono y toca 7 veces 'Número de compilación' hasta activar Opciones de desarrollador.",
+                    "2. Ajustes → Batería / Power Marathon → selecciona Shizuku y DroidPulse → 'Sin restricciones' (permite inicio automático).",
+                    "3. Abre Phone Master → Gestión de apps / Inicio automático → permite segundo plano para Shizuku y DroidPulse.",
+                    "4. Entra a Sistema → Opciones de desarrollador → activa 'Depuración inalámbrica' (con Wi-Fi). Si ves 'Desactivar monitoreo de permisos', actívalo.",
+                    "5. Abre Shizuku → 'Emparejamiento' → pon el código de 6 dígitos en la notificación y pulsa 'Iniciar'.",
+                    "6. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "MUY IMPORTANTE Tecno / Infinix: el error de conexión casi siempre se debe a Power Marathon o Phone Master cerrando Shizuku en segundo plano."
+            )
+            "coloros" -> Triple(
+                "Realme / Oppo / OnePlus (ColorOS)",
+                listOf(
+                    "1. Abre Ajustes → Acerca del dispositivo → Versión y toca 7 veces 'Número de compilación'.",
+                    "2. Ajustes → Batería → Shizuku y DroidPulse → 'Permitir actividad en segundo plano' / sin optimizar.",
+                    "3. Ajustes adicionales → Opciones de desarrollador → activa 'Depuración inalámbrica' y 'Desactivar monitoreo de permisos'.",
+                    "4. Abre Shizuku → 'Emparejamiento' → ingresa el código de 6 dígitos y pulsa 'Iniciar'.",
+                    "5. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "En Realme/Oppo es obligatorio activar 'Desactivar monitoreo de permisos' para modificar DNS o pausar apps en segundo plano."
+            )
+            "vivo" -> Triple(
+                "Vivo / iQOO (FuntouchOS / OriginOS)",
+                listOf(
+                    "1. Abre Ajustes → Acerca del teléfono → Información de software y toca 7 veces 'Número de compilación'.",
+                    "2. Ajustes → Batería → Consumo de energía en segundo plano → Shizuku y DroidPulse → 'Sin restricciones'.",
+                    "3. Sistema → Opciones de desarrollador → activa 'Depuración inalámbrica' (con Wi-Fi).",
+                    "4. Abre Shizuku → 'Emparejamiento' → vincula con el código de 6 dígitos y pulsa 'Iniciar'.",
+                    "5. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                ),
+                "Consejo Vivo: activa también el inicio automático en iManager para que Shizuku no se cierre."
+            )
             "samsung" -> Triple(
                 "Samsung Galaxy (One UI)",
                 listOf(
@@ -592,13 +802,13 @@ class MainActivity : Activity() {
                 "Consejo Motorola: usa Wi-Fi durante la vinculación inicial de Shizuku (después funciona sin PC ni Root)."
             )
             "generic" -> Triple(
-                "Otro Android (Realme, Honor, Vivo, Oppo)",
+                "Otro Android",
                 listOf(
                     "1. Abre Ajustes → Acerca del dispositivo y toca 7 veces 'Número de compilación'.",
                     "2. Ve a Sistema o Ajustes adicionales → Opciones de desarrollador.",
                     "3. Activa 'Depuración inalámbrica' (si existe, activa también 'Desactivar monitoreo de permisos').",
-                    "4. Abre Shizuku → 'Emparejamiento' → vincula con el código de 6 dígitos.",
-                    "5. Pulsa 'Iniciar' en Shizuku.",
+                    "4. Pon Shizuku y DroidPulse en Batería → Sin restricciones.",
+                    "5. Abre Shizuku → 'Emparejamiento' → vincula con el código de 6 dígitos y pulsa 'Iniciar'.",
                     "6. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
                 ),
                 "Si tu Android es 10 o anterior, Shizuku necesita activarse una vez conectándolo a una PC con el comando ADB que muestra Shizuku."
@@ -609,10 +819,10 @@ class MainActivity : Activity() {
                     "1. Abre Ajustes → Sobre el teléfono y toca 7 veces 'Versión de MIUI / HyperOS'.",
                     "2. Ve a Ajustes adicionales → Opciones de desarrollador.",
                     "3. Activa 'Depuración USB' Y TAMBIÉN 'Depuración USB (Ajustes de seguridad)' (necesita cuenta Mi y datos/SIM).",
-                    "4. Activa 'Depuración inalámbrica' conectado a Wi-Fi.",
-                    "5. Abre Shizuku → 'Emparejamiento' → 'Vincular dispositivo con código' y pon los 6 dígitos en la notificación de Shizuku.",
-                    "6. Pulsa 'Iniciar' en Shizuku.",
-                    "7. Vuelve a DroidPulse y pulsa 'Autorizar DroidPulse'.",
+                    "4. Ajustes → Batería → Shizuku y DroidPulse → 'Sin restricciones'.",
+                    "5. Activa 'Depuración inalámbrica' conectado a Wi-Fi.",
+                    "6. Abre Shizuku → 'Emparejamiento' → 'Vincular dispositivo con código' y pon los 6 dígitos en la notificación de Shizuku.",
+                    "7. Pulsa 'Iniciar' en Shizuku y vuelve a DroidPulse para autorizar.",
                 ),
                 "IMPORTANTE Xiaomi: sin el segundo interruptor 'Depuración USB (Ajustes de seguridad)', Android bloquea el Modo Juego Turbo y los cambios de Red/DNS."
             )
@@ -620,61 +830,114 @@ class MainActivity : Activity() {
     }
 
     private fun buildBrandSelector(onPicked: (String) -> Unit): LinearLayout {
+        val row1 = listOf("xiaomi" to "Xiaomi", "transsion" to "Tecno/Infinix", "samsung" to "Samsung")
+        val row2 = listOf("motorola" to "Moto", "coloros" to "Realme/Oppo", "vivo" to "Vivo", "generic" to "Otro")
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+            listOf(row1, row2).forEachIndexed { rowIdx, brands ->
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { if (rowIdx > 0) topMargin = dp(5) }
+                }
+                brands.forEachIndexed { idx, (id, label) ->
+                    val active = selectedBrandGuide == id
+                    val tv = TextView(this@MainActivity).apply {
+                        text = label
+                        gravity = Gravity.CENTER
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(if (active) cBg else cMuted)
+                        background = boxBg(if (active) cEmerald else cDark, if (active) cEmerald else cBorder, 6)
+                        setPadding(dp(4), dp(7), dp(4), dp(7))
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (idx < brands.lastIndex) rightMargin = dp(5)
+                        }
+                        setOnClickListener {
+                            selectedBrandGuide = id
+                            onPicked(id)
+                        }
+                    }
+                    row.addView(tv)
+                }
+                addView(row)
+            }
+        }
+    }
+
+    private fun checklistRow(stepNum: String, title: String, ok: Boolean, active: Boolean): LinearLayout {
+        val badgeColor = when {
+            ok -> cEmerald
+            active -> cAmber
+            else -> cMuted
+        }
+        val badgeText = when {
+            ok -> "OK"
+            active -> "AHORA"
+            else -> "PEND."
+        }
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, dp(6))
-            val brands = listOf(
-                "xiaomi" to "Xiaomi",
-                "samsung" to "Samsung",
-                "motorola" to "Moto",
-                "generic" to "Otro",
-            )
-            brands.forEachIndexed { idx, (id, label) ->
-                val active = selectedBrandGuide == id
-                val tv = TextView(this@MainActivity).apply {
-                    text = label
-                    gravity = Gravity.CENTER
-                    textSize = 11f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(if (active) cBg else cMuted)
-                    background = boxBg(if (active) cEmerald else cDark, if (active) cEmerald else cBorder, 6)
-                    setPadding(dp(4), dp(7), dp(4), dp(7))
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx < brands.lastIndex) rightMargin = dp(5)
-                    }
-                    setOnClickListener {
-                        selectedBrandGuide = id
-                        onPicked(id)
-                    }
-                }
-                addView(tv)
-            }
+            gravity = Gravity.CENTER_VERTICAL
+            background = boxBg(cDark, if (ok) cEmerald else if (active) cAmber else cBorder, 7)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+
+            addView(TextView(this@MainActivity).apply {
+                text = stepNum
+                gravity = Gravity.CENTER
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(cBg)
+                background = boxBg(badgeColor, badgeColor, 5)
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(9) }
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = title
+                setTextColor(if (ok) cEmerald else if (active) Color.WHITE else cMuted)
+                textSize = 12f
+                typeface = if (active || ok) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = badgeText
+                setTextColor(badgeColor)
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+            })
         }
     }
 
     private fun requireShizukuCard(): View {
         val st = shell.status()
+        val installed = shell.isShizukuInstalled()
+        val running = st == ShizukuStatus.PERMISSION_REQUIRED || st == ShizukuStatus.READY
+        val permitted = st == ShizukuStatus.READY
         val (brandTitle, steps, tip) = brandGuideSteps(selectedBrandGuide)
+
         return makeCard(cAmber).apply {
-            addView(sectionTitle("Configuración rápida (sin Root ni PC)", cAmber))
-            addView(bodyText(
-                when (st) {
-                    ShizukuStatus.NOT_INSTALLED ->
-                        "Para limpiar bloatware, cambiar DNS o escalar resolución sin Root, Android exige permisos de depuración (ADB). DroidPulse los obtiene usando Shizuku (gratis y código abierto)."
-                    ShizukuStatus.NOT_RUNNING ->
-                        "Shizuku ya está instalado. Solo falta abrirlo y activarlo con Depuración inalámbrica."
-                    else ->
-                        "Shizuku ya está activo. Toca 'Autorizar DroidPulse' para empezar."
-                }
-            ))
+            addView(sectionTitle("Configuración rápida en 3 pasos (sin Root)", cAmber))
+            addView(bodyText("Completa estos 3 pasos para optimizar tu celular de forma segura:"))
+            addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8))
+            })
+            addView(checklistRow("1", "Instalar Shizuku (gratis, ~2 MB)", installed, !installed))
+            addView(checklistRow("2", "Iniciar Shizuku por Depuración inalámbrica", running, installed && !running))
+            addView(checklistRow("3", "Autorizar DroidPulse en Shizuku", permitted, running && !permitted))
 
             if (st != ShizukuStatus.PERMISSION_REQUIRED) {
                 addView(TextView(this@MainActivity).apply {
-                    text = "Selecciona tu marca para ver los pasos exactos:"
+                    text = "Pasos exactos para tu marca (${engine.oemFamily().displayName}):"
                     setTextColor(cText)
                     textSize = 11.5f
                     typeface = Typeface.DEFAULT_BOLD
-                    setPadding(0, dp(10), 0, dp(2))
+                    setPadding(0, dp(8), 0, dp(2))
                 })
                 addView(buildBrandSelector { render() })
                 addView(LinearLayout(this@MainActivity).apply {
@@ -746,7 +1009,7 @@ class MainActivity : Activity() {
                     btnRow.addView(makeButton("Autorizar DroidPulse", cEmerald, cBg) {
                         val err = shell.requestPermission(REQ_SHIZUKU)
                         if (err != null) {
-                            toast(err)
+                            showErrorOrPopup(err)
                         } else if (shell.status() == ShizukuStatus.READY) {
                             refreshAll()
                         }
@@ -757,13 +1020,21 @@ class MainActivity : Activity() {
             }
             addView(btnRow)
 
-            addView(makeButton("Ver guía completa paso a paso", cDark, cSky, cSky) {
+            val helpRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            helpRow.addView(makeButton("Ver guía completa", cDark, cSky, cSky) {
                 showGuideDialog()
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
-                    topMargin = dp(8)
-                }
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
             })
+            helpRow.addView(makeButton("Reportar error", cDark, cMuted, cBorder) {
+                sendCurrentDiagnosticReport("Ayuda desde pantalla de configuración")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+            })
+            addView(helpRow)
         }
     }
 
@@ -778,10 +1049,113 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun makeUpdateBanner(manifest: UpdateManifest): LinearLayout {
+        val accent = if (manifest.criticalUpdate) cRose else cSky
+        return makeCard(accent).apply {
+            addView(sectionTitle(
+                if (manifest.criticalUpdate) "Actualización importante v${manifest.latestVersion}"
+                else "Nueva versión disponible: v${manifest.latestVersion}",
+                accent
+            ))
+            val notes = if (manifest.changelog.isNotEmpty()) {
+                manifest.changelog.take(3).joinToString("\n") { "• $it" }
+            } else {
+                "Incluye mejoras de estabilidad, optimización y compatibilidad."
+            }
+            addView(bodyText(notes))
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            row.addView(makeButton("Descargar v${manifest.latestVersion}", accent, cBg) {
+                safeStartActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(manifest.apkUrl)),
+                    "Abre GitHub Releases para descargar el APK actualizado."
+                )
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) }
+            })
+            if (!manifest.criticalUpdate) {
+                row.addView(makeButton("Más tarde", cDark, cMuted, cBorder) {
+                    dismissUpdateBanner = true
+                    render()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40))
+                    setPadding(dp(14), 0, dp(14), 0)
+                })
+            }
+            addView(row)
+        }
+    }
+
+    private fun makeBatteryBanner(): LinearLayout {
+        val oem = engine.oemFamily()
+        val tip = if (oem == OemFamily.TRANSSION) {
+            "Tu equipo ${oem.displayName} tiene ahorro de batería activo sobre DroidPulse (Power Marathon / Phone Master). Esto causa cierres o timeouts con Shizuku."
+        } else {
+            "Android tiene activo el ahorro de batería sobre DroidPulse. Ponlo en 'Sin restricciones' para evitar cortes de Shizuku."
+        }
+        return makeCard(cAmber).apply {
+            addView(sectionTitle("Evita cierres: quita el ahorro de batería", cAmber))
+            addView(bodyText(tip))
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            row.addView(makeButton("Ajustes de batería", cAmber, cBg) { openBatterySettings() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+            })
+            row.addView(makeButton("Ocultar", cDark, cMuted, cBorder) {
+                dismissBatteryBanner = true
+                render()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38))
+                setPadding(dp(14), 0, dp(14), 0)
+            })
+            addView(row)
+        }
+    }
+
     private fun render() {
         val container = contentContainer ?: return
+        val prevScrollY = mainScroll?.scrollY ?: 0
         try {
             container.removeAllViews()
+
+            if (safeMode) {
+                container.addView(makeCard(cSky).apply {
+                    addView(sectionTitle("Modo seguro activo", cSky))
+                    addView(bodyText("Se desactivó la conexión automática para evitar cierres. Puedes enviar el reporte o pulsar 'Conectar y actualizar' cuando quieras."))
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    row.addView(makeButton("Conectar ahora", cEmerald, cBg) {
+                        safeMode = false
+                        refreshAll()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+                    })
+                    row.addView(makeButton("Enviar error", cDark, cSky, cSky) {
+                        sendCurrentDiagnosticReport("Abierto en modo seguro")
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                    })
+                    addView(row)
+                })
+            }
+
+            pendingUpdate?.takeIf { !dismissUpdateBanner }?.let { upd ->
+                container.addView(makeUpdateBanner(upd))
+            }
+
+            if (!dismissBatteryBanner &&
+                Diagnostics.isAggressiveBatteryOem(engine.oemFamily()) &&
+                !engine.isBatteryOptimizationIgnored()
+            ) {
+                container.addView(makeBatteryBanner())
+            }
+
             val ready = shell.status() == ShizukuStatus.READY
 
             if (!ready) {
@@ -823,24 +1197,99 @@ class MainActivity : Activity() {
                 "network" -> renderNetwork(container)
                 "security" -> renderSecurity(container)
             }
+
+            mainScroll?.post {
+                try {
+                    mainScroll?.scrollTo(0, prevScrollY)
+                } catch (_: Throwable) {
+                }
+            }
         } catch (t: Throwable) {
+            DiagnosticsLog.recordError("render", "${t.javaClass.simpleName}: ${t.message}")
             container.addView(makeCard(cRose).apply {
                 addView(sectionTitle("Error mostrando vista", cRose))
                 addView(bodyText("${t.javaClass.simpleName}: ${t.message}"))
+                addView(makeButton("Enviar reporte", cRose, Color.WHITE) {
+                    sendCurrentDiagnosticReport("Error render tab=$activeTab: ${t.message}")
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
+                        topMargin = dp(8)
+                    }
+                })
             })
+        }
+    }
+
+    private fun makeMetricBarRow(label: String, valueText: String, percent: Int, barColor: Int): LinearLayout {
+        val clamped = percent.coerceIn(0, 100)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(4))
+
+            val header = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(this@MainActivity).apply {
+                    text = label
+                    setTextColor(cText)
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = valueText
+                    setTextColor(barColor)
+                    textSize = 11.5f
+                    typeface = Typeface.MONOSPACE
+                })
+            }
+            addView(header)
+
+            val track = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = boxBg(Color.parseColor("#1B2230"), Color.parseColor("#1B2230"), 4)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                    topMargin = dp(4)
+                }
+                weightSum = 100f
+                val fill = View(this@MainActivity).apply {
+                    background = boxBg(barColor, barColor, 4)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, clamped.toFloat())
+                }
+                addView(fill)
+            }
+            addView(track)
         }
     }
 
     private fun makeMetricsCard(brand: String, model: String, ver: String, m: LiveMetrics): LinearLayout {
         val ramPct = if (m.ramTotalMb > 0) (((m.ramTotalMb - m.ramAvailableMb) / m.ramTotalMb) * 100).roundToInt() else 0
         val stoPct = if (m.storageTotalGb > 0) (((m.storageTotalGb - m.storageFreeGb) / m.storageTotalGb) * 100).roundToInt() else 0
+        val tempPct = ((m.temperatureC / 50.0) * 100).roundToInt().coerceIn(0, 100)
         val freeRamGb = String.format(Locale.US, "%.2f", m.ramAvailableMb / 1024.0)
         val totalRamGb = String.format(Locale.US, "%.1f", m.ramTotalMb / 1024.0)
+
+        val ramColor = when {
+            ramPct >= 82 -> cRose
+            ramPct >= 68 -> cAmber
+            else -> cEmerald
+        }
+        val stoColor = when {
+            stoPct >= 88 -> cRose
+            stoPct >= 75 -> cAmber
+            else -> cSky
+        }
+        val tempColor = when {
+            m.temperatureC >= 41.0 -> cRose
+            m.temperatureC >= 38.0 -> cAmber
+            else -> cEmerald
+        }
+
         return makeCard().apply {
             addView(sectionTitle("$brand $model • Android $ver", cEmerald))
-            addView(metricRow("RAM libre", "$freeRamGb GB de $totalRamGb GB ($ramPct% en uso)"))
-            addView(metricRow("Almacenamiento", "${m.storageFreeGb} GB libres de ${m.storageTotalGb} GB ($stoPct% en uso)"))
-            addView(metricRow("Temperatura / Batería", "${m.temperatureC} °C • ${m.batteryLevel}%"))
+            addView(makeMetricBarRow("Memoria RAM ($ramPct% en uso)", "$freeRamGb / $totalRamGb GB libres", ramPct, ramColor))
+            addView(makeMetricBarRow("Almacenamiento ($stoPct% en uso)", "${m.storageFreeGb} / ${m.storageTotalGb} GB libres", stoPct, stoColor))
+            addView(makeMetricBarRow("Temperatura • Batería ${m.batteryLevel}%", "${m.temperatureC} °C", tempPct, tempColor))
         }
     }
 
@@ -860,22 +1309,76 @@ class MainActivity : Activity() {
 
         container.addView(makeMetricsCard(rep.brand, rep.model, rep.androidVersion, rep.metrics))
 
+        // Smart "What to do next" recommendation card
+        val rec = when {
+            rep.greenCount > 0 -> Triple(
+                "Recomendado: limpiar ${rep.greenCount} apps de basura segura",
+                "Son anuncios/telemetría verificada del catálogo v${rep.dbVersion}. 100% reversible.",
+                "Ir a Semáforo" to {
+                    activeTab = "cleaner"
+                    updateTabStyles()
+                    render()
+                }
+            )
+            rep.metrics.storageTotalGb > 0 && (rep.metrics.storageFreeGb / rep.metrics.storageTotalGb) < 0.15 -> Triple(
+                "Poco espacio libre (${rep.metrics.storageFreeGb} GB)",
+                "Con menos de 15% libre el celular da tirones. Recorta caché y revisa apps antiguas sin usar.",
+                "Limpiar caché" to {
+                    runTask("Recortando caché del sistema...") {
+                        val msg = engine.trimCaches()
+                        lastReport = engine.generateRadiography { s -> setProgressText(s) }
+                        safeUi { toast(msg) }
+                    }
+                }
+            )
+            rep.metrics.ramAvailableMb < 1100.0 -> Triple(
+                "RAM baja disponible (${rep.metrics.ramAvailableMb.roundToInt()} MB)",
+                "Cierra apps en segundo plano para ganar fluidez antes de abrir tu juego.",
+                "Liberar RAM" to {
+                    val targets = rep.apps.filter { !it.isSystem && it.level != "red" }.map { it.pkg }
+                    runTask("Liberando memoria RAM...") {
+                        val msg = engine.boostRam(targets)
+                        lastReport = engine.generateRadiography { s -> setProgressText(s) }
+                        safeUi { toast(msg) }
+                    }
+                }
+            )
+            else -> Triple(
+                "Equipo estable • Listo para jugar",
+                "Puedes activar Modo Juego Turbo o estabilizar tu Ping desde la pestaña Red.",
+                "Abrir Turbo" to {
+                    activeTab = "turbo"
+                    updateTabStyles()
+                    render()
+                }
+            )
+        }
+        container.addView(makeCard(cEmerald).apply {
+            addView(sectionTitle(rec.first, cEmerald))
+            addView(bodyText(rec.second))
+            addView(makeButton(rec.third.first, cEmerald, cBg) { rec.third.second() }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)).apply {
+                    topMargin = dp(8)
+                }
+            })
+        })
+
         val actions = makeCard().apply {
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             row.addView(makeButton("Liberar RAM", cEmerald, cBg) {
                 val targets = rep.apps.filter { !it.isSystem && it.level != "red" }.map { it.pkg }
-                runTask {
+                runTask("Liberando memoria RAM...") {
                     val msg = engine.boostRam(targets)
-                    lastReport = engine.generateRadiography()
+                    lastReport = engine.generateRadiography { s -> setProgressText(s) }
                     safeUi { toast(msg) }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) }
             })
             row.addView(makeButton("Limpiar caché", cDark, cSky, cSky) {
-                runTask {
+                runTask("Recortando caché del sistema...") {
                     val msg = engine.trimCaches()
-                    lastReport = engine.generateRadiography()
+                    lastReport = engine.generateRadiography { s -> setProgressText(s) }
                     safeUi { toast(msg) }
                 }
             }.apply {
@@ -959,21 +1462,67 @@ class MainActivity : Activity() {
         })
 
         container.addView(makeCard(cAmber).apply {
-            val limit = 40
-            val suffix = if (yellows.size > limit) " (mostrando top $limit por RAM)" else ""
-            addView(sectionTitle("Opcionales — tú decides (${yellows.size})$suffix", cAmber))
-            yellows.take(limit).forEach { app ->
-                val cb = CheckBox(this@MainActivity).apply {
-                    text = if (app.liveRamMb > 0) "${app.label} (${app.liveRamMb} MB en uso)" else app.label
-                    setTextColor(cText)
-                    textSize = 12.5f
-                    isChecked = app.pkg in selectedYellow
-                    setOnCheckedChangeListener { _, checked ->
-                        if (checked) selectedYellow.add(app.pkg) else selectedYellow.remove(app.pkg)
-                    }
-                }
-                addView(cb)
+            val filteredYellows = if (cleanerQuery.isBlank()) {
+                yellows
+            } else {
+                val q = cleanerQuery.trim().lowercase()
+                yellows.filter { it.label.lowercase().contains(q) || it.pkg.lowercase().contains(q) }
             }
+            val limit = 40
+            val suffix = if (filteredYellows.size > limit) " (mostrando top $limit por RAM)" else ""
+            addView(sectionTitle("Opcionales — tú decides (${filteredYellows.size})$suffix", cAmber))
+
+            val listHolder = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            fun populateYellows(query: String) {
+                listHolder.removeAllViews()
+                val q = query.trim().lowercase()
+                val matches = if (q.isBlank()) yellows else yellows.filter {
+                    it.label.lowercase().contains(q) || it.pkg.lowercase().contains(q)
+                }
+                if (matches.isEmpty()) {
+                    listHolder.addView(bodyText("Ninguna app coincide con \"$query\"."))
+                    return
+                }
+                matches.take(limit).forEach { app ->
+                    val cb = CheckBox(this@MainActivity).apply {
+                        text = if (app.liveRamMb > 0) "${app.label} (${app.liveRamMb} MB en uso)" else app.label
+                        setTextColor(cText)
+                        textSize = 12.5f
+                        isChecked = app.pkg in selectedYellow
+                        setOnCheckedChangeListener { _, checked ->
+                            if (checked) selectedYellow.add(app.pkg) else selectedYellow.remove(app.pkg)
+                        }
+                    }
+                    listHolder.addView(cb)
+                }
+            }
+
+            val searchInput = EditText(this@MainActivity).apply {
+                hint = "Buscar app (ej. TikTok, Facebook, browser...)"
+                setHintTextColor(cMuted)
+                setTextColor(cText)
+                textSize = 12f
+                isSingleLine = true
+                background = boxBg(cDark, cBorder, 7)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setText(cleanerQuery)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6); bottomMargin = dp(6) }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        val next = s?.toString().orEmpty()
+                        cleanerQuery = next
+                        populateYellows(next)
+                    }
+                    override fun afterTextChanged(s: Editable?) {}
+                })
+            }
+            addView(searchInput)
+            populateYellows(cleanerQuery)
+            addView(listHolder)
         })
 
         if (rep.disabledPackages.isNotEmpty()) {
@@ -1437,6 +1986,31 @@ class MainActivity : Activity() {
                     ))
                 })
 
+                box.addView(makeCard(cBorder).apply {
+                    addView(sectionTitle("4. Actualizaciones y diagnóstico", cEmerald))
+                    val rulesVer = lastReport?.dbVersion ?: engine.loadDatabase().version
+                    addView(bodyText(
+                        "• Versión instalada: DroidPulse v${BuildConfig.VERSION_NAME} (Reglas v$rulesVer)\n" +
+                            "• Equipo detectado: ${Build.BRAND} ${Build.MODEL} (${engine.oemFamily().displayName})\n" +
+                            "• ROM: ${DiagnosticsLog.detectRomSummary()}"
+                    ))
+                    val toolRow = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    toolRow.addView(makeButton("Buscar actualizaciones", cDark, cEmerald, cEmerald) {
+                        checkUpdatesAsync(force = true)
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+                    })
+                    toolRow.addView(makeButton("Enviar diagnóstico", cDark, cAmber, cAmber) {
+                        sendCurrentDiagnosticReport("Diagnóstico enviado desde la Guía")
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                    })
+                    addView(toolRow)
+                })
+
                 val actions = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, dp(4), 0, dp(8))
@@ -1600,5 +2174,9 @@ class MainActivity : Activity() {
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         } catch (_: Throwable) {
         }
+    }
+
+    companion object {
+        const val EXTRA_SAFE_MODE = "extra_safe_mode"
     }
 }

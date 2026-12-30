@@ -108,4 +108,94 @@ class SafetyAndParserTest {
         assertFalse(OptimizerEngine.hasAppOpsAllow("not allowed"))
         assertFalse(OptimizerEngine.hasAppOpsAllow("No operations."))
     }
+
+    @Test
+    fun detectsTranssionAndOtherOemsCorrectly() {
+        assertEquals(OemFamily.TRANSSION, Diagnostics.detectOem("TECNO", "TECNO MOBILE LIMITED", "HiOS-13.5"))
+        assertEquals(OemFamily.TRANSSION, Diagnostics.detectOem("Infinix", "INFINIX", "XOS-14"))
+        assertEquals(OemFamily.TRANSSION, Diagnostics.detectOem("itel", "ITEL", "P40"))
+        assertEquals(OemFamily.XIAOMI, Diagnostics.detectOem("Redmi", "Xiaomi", "HyperOS"))
+        assertEquals(OemFamily.COLOROS, Diagnostics.detectOem("realme", "OPPO", "RMX"))
+        assertEquals(OemFamily.VIVO, Diagnostics.detectOem("vivo", "vivo", "Funtouch"))
+        assertEquals(OemFamily.SAMSUNG, Diagnostics.detectOem("samsung", "samsung", "TP1A"))
+        assertEquals(OemFamily.MOTOROLA, Diagnostics.detectOem("motorola", "motorola", "MyUX"))
+
+        assertTrue(Diagnostics.isAggressiveBatteryOem(OemFamily.TRANSSION))
+        assertTrue(Diagnostics.isAggressiveBatteryOem(OemFamily.XIAOMI))
+        assertFalse(Diagnostics.isAggressiveBatteryOem(OemFamily.MOTOROLA))
+    }
+
+    @Test
+    fun classifiesTranssionBindAndTimeoutAndCrashErrors() {
+        val bind = Diagnostics.forBindFailed(OemFamily.TRANSSION, "TIMEOUT (10s)")
+        assertTrue(bind.title.contains("HiOS"))
+        assertEquals(DiagnosticAction.OPEN_BATTERY_SETTINGS, bind.action)
+        assertTrue(bind.message.contains("TIMEOUT (10s)"))
+
+        val timeout = Diagnostics.classifyShellErrorForOem("SHELL_TIMEOUT: Tiempo de espera agotado", OemFamily.TRANSSION)
+        assertNotNull(timeout)
+        assertEquals(DiagnosticAction.OPEN_BATTERY_SETTINGS, timeout!!.action)
+
+        val perm = Diagnostics.classifyShellErrorForOem("SecurityException: Permission Denial", OemFamily.TRANSSION)
+        assertNotNull(perm)
+        assertTrue(perm!!.title.contains("Tecno"))
+
+        val (oomTitle, _) = Diagnostics.classifyCrashReason("java.lang.OutOfMemoryError", OemFamily.TRANSSION)
+        assertTrue(oomTitle.contains("RAM"))
+
+        val (themeTitle, _) = Diagnostics.classifyCrashReason("android.view.InflateException", OemFamily.TRANSSION)
+        assertTrue(themeTitle.contains("visual"))
+    }
+
+    @Test
+    fun evaluatesProgressiveUpdateRolloutAndRulesValidation() {
+        assertEquals(116, UpdateManager.versionNameToCode("v1.1.6"))
+        assertEquals(120, UpdateManager.versionNameToCode("1.2.0-beta"))
+
+        val manifest = UpdateManifest(
+            latestVersion = "1.2.0",
+            versionCode = 120,
+            minSupportedVersionCode = 110,
+            rolloutPercent = 30,
+            criticalUpdate = false,
+            apkUrl = "https://github.com/jose-seminario/DroidPulse/releases/latest/download/DroidPulseAndroid.apk",
+            releasePageUrl = "https://github.com/jose-seminario/DroidPulse/releases/latest",
+            rulesUrl = UpdateManager.DEFAULT_RULES_URL,
+            changelog = listOf("Mejora"),
+            disabledFeatures = setOf("demo_flag"),
+        )
+
+        // Within 30% rollout
+        assertTrue(UpdateManager.isUpdateEligible(116, "1.1.6", manifest, 10))
+        // Outside 30% rollout
+        assertFalse(UpdateManager.isUpdateEligible(116, "1.1.6", manifest, 75))
+        // Below minSupportedVersionCode ignores rollout gating
+        assertTrue(UpdateManager.isUpdateEligible(105, "1.0.5", manifest, 99))
+        // Critical update ignores rollout gating
+        assertTrue(UpdateManager.isUpdateEligible(116, "1.1.6", manifest.copy(criticalUpdate = true), 99))
+        // Already up to date
+        assertFalse(UpdateManager.isUpdateEligible(120, "1.2.0", manifest, 0))
+
+        assertTrue(UpdateManager.isSafeHttpsUrl("https://github.com/jose-seminario/DroidPulse"))
+        assertFalse(UpdateManager.isSafeHttpsUrl("http://insecure.example/a.apk"))
+
+        val bucket = DiagnosticsLog.computeRolloutBucket("test-device-uuid")
+        assertTrue(bucket in 0..99)
+    }
+
+    @Test
+    fun adaptsShellTimeoutsForHeavyCommands() {
+        assertEquals(
+            ShellService.LONG_COMMAND_TIMEOUT_SECONDS,
+            ShellService.timeoutForCommand(arrayOf("pm", "list", "packages", "-e"))
+        )
+        assertEquals(
+            ShellService.LONG_COMMAND_TIMEOUT_SECONDS,
+            ShellService.timeoutForCommand(arrayOf("cmd", "package", "compile", "-m", "speed", "com.dts.freefireth"))
+        )
+        assertEquals(
+            ShellService.COMMAND_TIMEOUT_SECONDS,
+            ShellService.timeoutForCommand(arrayOf("settings", "get", "global", "wifi_sleep_policy"))
+        )
+    }
 }

@@ -10,8 +10,8 @@ import kotlin.system.exitProcess
 /**
  * Runs inside Shizuku's privileged ADB shell process (uid=2000).
  * Supports both Shizuku v12 no-arg and Shizuku v13 Context constructors,
- * drains stdout/stderr without pipe deadlocks, and caps output safely below
- * Android's 1 MB Binder IPC transaction limit.
+ * reads UTF-8 safely without pipe deadlocks, adapts timeouts for slow eMMC
+ * devices (Tecno/Infinix/MediaTek), and caps payloads safely below Binder's 1 MB limit.
  */
 class ShellService() : IShellService.Stub() {
 
@@ -37,8 +37,11 @@ class ShellService() : IShellService.Stub() {
     }
 
     private fun runProcess(cmd: Array<String>): String {
+        var process: Process? = null
         return try {
-            val process = ProcessBuilder(*cmd).start()
+            val timeoutSec = timeoutForCommand(cmd)
+            val proc = ProcessBuilder(*cmd).start()
+            process = proc
             val stdoutBuf = StringBuilder()
             val stderrBuf = StringBuilder()
             var stdoutTruncated = false
@@ -46,7 +49,7 @@ class ShellService() : IShellService.Stub() {
 
             val outThread = Thread {
                 try {
-                    BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                    BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
                             val l = line ?: continue
@@ -63,7 +66,7 @@ class ShellService() : IShellService.Stub() {
             }
             val errThread = Thread {
                 try {
-                    BufferedReader(InputStreamReader(process.errorStream)).use { reader ->
+                    BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
                             val l = line ?: continue
@@ -80,17 +83,18 @@ class ShellService() : IShellService.Stub() {
             }
             outThread.start()
             errThread.start()
-            val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+
+            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!finished) {
                 try {
-                    process.destroyForcibly()
+                    proc.destroyForcibly()
                 } catch (_: Throwable) {
                 }
                 outThread.join(1000)
                 errThread.join(1000)
-                return errorJson("Tiempo de espera agotado (${COMMAND_TIMEOUT_SECONDS}s) ejecutando comando.")
+                return errorJson("SHELL_TIMEOUT: Tiempo de espera agotado (${timeoutSec}s) ejecutando comando.")
             }
-            val exitCode = process.exitValue()
+            val exitCode = proc.exitValue()
             outThread.join(3000)
             errThread.join(3000)
 
@@ -111,8 +115,16 @@ class ShellService() : IShellService.Stub() {
                 put("stdout", finalOut)
                 put("stderr", finalErr)
             }.toString()
+        } catch (oom: OutOfMemoryError) {
+            try {
+                process?.destroyForcibly()
+            } catch (_: Throwable) {
+            }
+            errorJson("SHELL_OOM: Memoria insuficiente al leer salida del comando.")
+        } catch (sec: SecurityException) {
+            errorJson("SecurityException: ${sec.message ?: "Permiso denegado por el sistema"}")
         } catch (t: Throwable) {
-            errorJson(t.message ?: "Error ejecutando comando")
+            errorJson("${t.javaClass.simpleName}: ${t.message ?: "Error ejecutando comando"}")
         }
     }
 
@@ -126,9 +138,26 @@ class ShellService() : IShellService.Stub() {
     }
 
     companion object {
-        const val COMMAND_TIMEOUT_SECONDS = 12L
+        const val COMMAND_TIMEOUT_SECONDS = 18L
+        const val LONG_COMMAND_TIMEOUT_SECONDS = 35L
         const val MAX_OUTPUT_CHARS = 220_000
         const val MAX_ERR_CHARS = 24_000
+
+        fun timeoutForCommand(cmd: Array<String>): Long {
+            val joined = cmd.joinToString(" ").lowercase()
+            return if (
+                joined.contains("compile") ||
+                joined.contains("ping") ||
+                joined.contains("usagestats") ||
+                joined.contains("trim-caches") ||
+                joined.contains("dumpsys meminfo") ||
+                joined.contains("pm list packages")
+            ) {
+                LONG_COMMAND_TIMEOUT_SECONDS
+            } else {
+                COMMAND_TIMEOUT_SECONDS
+            }
+        }
 
         fun capOutput(raw: String): String {
             val trimmed = raw.trim()

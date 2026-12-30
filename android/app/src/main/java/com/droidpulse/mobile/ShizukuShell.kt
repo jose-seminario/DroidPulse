@@ -36,7 +36,13 @@ class ShizukuShell(private val context: Context) {
     @Volatile
     private var service: IShellService? = null
 
+    @Volatile
     private var connection: ServiceConnection? = null
+
+    @Volatile
+    var lastBindError: String? = null
+        private set
+
     private val bindLock = Any()
 
     private val serviceArgs by lazy {
@@ -59,22 +65,53 @@ class ShizukuShell(private val context: Context) {
         }
     }
 
+    fun shizukuInfoSummary(): String {
+        val installed = isShizukuInstalled()
+        val versionName = try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0).versionName ?: "?"
+        } catch (_: Throwable) {
+            "no instalada"
+        }
+        val alive = try {
+            Shizuku.pingBinder()
+        } catch (_: Throwable) {
+            false
+        }
+        val apiVer = try {
+            if (alive) Shizuku.getVersion().toString() else "n/a"
+        } catch (_: Throwable) {
+            "?"
+        }
+        val perm = try {
+            if (alive && !Shizuku.isPreV11()) {
+                if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) "granted" else "denied"
+            } else {
+                "n/a"
+            }
+        } catch (_: Throwable) {
+            "?"
+        }
+        return "installed=$installed appVer=$versionName binderAlive=$alive api=$apiVer perm=$perm"
+    }
+
     fun status(): ShizukuStatus {
-        return try {
+        val result = try {
             if (!Shizuku.pingBinder()) {
-                return if (isShizukuInstalled()) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
-            }
-            if (Shizuku.isPreV11()) {
-                return ShizukuStatus.PERMISSION_REQUIRED
-            }
-            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                if (isShizukuInstalled()) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
+            } else if (Shizuku.isPreV11()) {
+                ShizukuStatus.PERMISSION_REQUIRED
+            } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
                 ShizukuStatus.READY
             } else {
                 ShizukuStatus.PERMISSION_REQUIRED
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            DiagnosticsLog.recordError("shizuku.status", "${t.javaClass.simpleName}: ${t.message}")
             if (isShizukuInstalled()) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
         }
+        DiagnosticsLog.lastShizukuStatus = "${result.name} (${shizukuInfoSummary()})"
+        return result
     }
 
     /** Returns null on success, or a user-facing error message if request failed. */
@@ -89,70 +126,154 @@ class ShizukuShell(private val context: Context) {
             if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
                 return null
             }
+            DiagnosticsLog.crumb("shizuku.requestPermission")
             Shizuku.requestPermission(requestCode)
             null
         } catch (t: Throwable) {
-            "No se pudo pedir permiso a Shizuku: ${t.message ?: "abre Shizuku y autoriza DroidPulse manualmente"}"
+            val msg = "${t.javaClass.simpleName}: ${t.message ?: "error solicitando permiso"}"
+            DiagnosticsLog.recordError("shizuku.requestPermission", msg)
+            "No se pudo pedir permiso a Shizuku ($msg). Abre Shizuku y autoriza DroidPulse manualmente."
         }
     }
 
-    fun ensureBound(timeoutSeconds: Long = 5): Boolean {
-        service?.let {
-            try {
-                if (it.asBinder().isBinderAlive) return true
-            } catch (_: Throwable) {
-            }
+    private fun isServiceAlive(): Boolean {
+        val s = service ?: return false
+        return try {
+            s.asBinder().isBinderAlive
+        } catch (_: Throwable) {
+            false
         }
-        if (status() != ShizukuStatus.READY) return false
+    }
+
+    /**
+     * Binds to Shizuku's UserService with a generous timeout (10s) and 1 clean retry
+     * to handle slow Tecno/HiOS/Infinix/MediaTek cold starts and aggressive battery managers.
+     */
+    fun ensureBound(timeoutSeconds: Long = 10, maxAttempts: Int = 2): Boolean {
+        if (isServiceAlive()) return true
+        val st = status()
+        if (st != ShizukuStatus.READY) {
+            lastBindError = "Estado Shizuku no listo: ${st.name}"
+            DiagnosticsLog.recordBindError(lastBindError)
+            return false
+        }
 
         synchronized(bindLock) {
-            service?.let {
-                try {
-                    if (it.asBinder().isBinderAlive) return true
-                } catch (_: Throwable) {
-                }
-            }
-            val latch = CountDownLatch(1)
-            val conn = object : ServiceConnection {
-                override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                    service = try {
-                        if (binder != null && binder.isBinderAlive) {
-                            IShellService.Stub.asInterface(binder)
-                        } else {
-                            null
-                        }
-                    } catch (_: Throwable) {
-                        null
+            if (isServiceAlive()) return true
+
+            for (attempt in 1..maxAttempts) {
+                if (attempt > 1) {
+                    DiagnosticsLog.crumb("shizuku.bind.retry", "intento $attempt/$maxAttempts")
+                    safeUnbindLocked()
+                    try {
+                        Thread.sleep(450)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
                     }
-                    latch.countDown()
                 }
 
-                override fun onServiceDisconnected(name: ComponentName?) {
-                    service = null
+                val ok = attemptSingleBindLocked(timeoutSeconds, attempt)
+                if (ok && isServiceAlive()) {
+                    lastBindError = null
+                    DiagnosticsLog.recordBindError(null)
+                    DiagnosticsLog.crumb("shizuku.bind.ok", "intento=$attempt")
+                    return true
                 }
             }
-            connection = conn
-            return try {
-                Shizuku.bindUserService(serviceArgs, conn)
-                latch.await(timeoutSeconds, TimeUnit.SECONDS) && service != null
-            } catch (_: Throwable) {
+            return false
+        }
+    }
+
+    private fun attemptSingleBindLocked(timeoutSeconds: Long, attempt: Int): Boolean {
+        val latch = CountDownLatch(1)
+        var callbackError: String? = null
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                try {
+                    if (binder != null && binder.isBinderAlive) {
+                        service = IShellService.Stub.asInterface(binder)
+                        if (service == null) {
+                            callbackError = "IShellService.Stub.asInterface devolvió null"
+                        }
+                    } else {
+                        service = null
+                        callbackError = "Binder conectado pero nulo o muerto"
+                    }
+                } catch (t: Throwable) {
+                    service = null
+                    callbackError = "${t.javaClass.simpleName}: ${t.message}"
+                } finally {
+                    latch.countDown()
+                }
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                DiagnosticsLog.crumb("shizuku.serviceDisconnected")
+                service = null
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                DiagnosticsLog.crumb("shizuku.bindingDied")
+                service = null
+                callbackError = "Binding muerto (el sistema cerró el proceso auxiliar)"
+                latch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                DiagnosticsLog.crumb("shizuku.nullBinding")
+                service = null
+                callbackError = "NullBinding (el fabricante bloqueó el servicio auxiliar)"
+                latch.countDown()
+            }
+        }
+        connection = conn
+
+        return try {
+            DiagnosticsLog.crumb("shizuku.bind.start", "intento=$attempt timeout=${timeoutSeconds}s")
+            Shizuku.bindUserService(serviceArgs, conn)
+            val completed = latch.await(timeoutSeconds, TimeUnit.SECONDS)
+            if (!completed) {
+                lastBindError = "TIMEOUT (${timeoutSeconds}s) esperando servicio Shizuku (posible bloqueo de batería HiOS/XOS/MIUI)"
+                DiagnosticsLog.recordBindError(lastBindError)
                 false
+            } else if (service == null) {
+                lastBindError = callbackError ?: "Servicio Shizuku no entregó interfaz válida"
+                DiagnosticsLog.recordBindError(lastBindError)
+                false
+            } else {
+                true
+            }
+        } catch (t: Throwable) {
+            service = null
+            lastBindError = "${t.javaClass.simpleName}: ${t.message ?: "fallo en bindUserService"}"
+            DiagnosticsLog.recordBindError(lastBindError)
+            false
+        }
+    }
+
+    private fun safeUnbindLocked() {
+        val conn = connection
+        connection = null
+        service = null
+        if (conn != null) {
+            try {
+                Shizuku.unbindUserService(serviceArgs, conn, true)
+            } catch (_: Throwable) {
             }
         }
     }
 
     fun unbind() {
-        try {
-            connection?.let { Shizuku.unbindUserService(serviceArgs, it, true) }
-        } catch (_: Throwable) {
+        synchronized(bindLock) {
+            safeUnbindLocked()
         }
-        service = null
-        connection = null
     }
 
     fun exec(vararg args: String): ShellResult {
         if (!ensureBound()) {
-            return ShellResult(false, -1, "", "Shizuku no está conectado o no tiene permiso.")
+            val detail = lastBindError?.let { " ($it)" }.orEmpty()
+            return ShellResult(false, -1, "", "Shizuku no está conectado o fue bloqueado por el sistema$detail.")
         }
         return try {
             val s = service ?: return ShellResult(false, -1, "", "Servicio Shizuku desconectado.")
@@ -160,13 +281,16 @@ class ShizukuShell(private val context: Context) {
             parseResult(raw)
         } catch (t: Throwable) {
             service = null
-            ShellResult(false, -1, "", t.message ?: "Error de conexión con Shizuku.")
+            val msg = "${t.javaClass.simpleName}: ${t.message ?: "Error de conexión con Shizuku."}"
+            DiagnosticsLog.recordError("shizuku.exec", "${args.take(3).joinToString(" ")} -> $msg")
+            ShellResult(false, -1, "", msg)
         }
     }
 
     fun execShell(shellCmd: String): ShellResult {
         if (!ensureBound()) {
-            return ShellResult(false, -1, "", "Shizuku no está conectado o no tiene permiso.")
+            val detail = lastBindError?.let { " ($it)" }.orEmpty()
+            return ShellResult(false, -1, "", "Shizuku no está conectado o fue bloqueado por el sistema$detail.")
         }
         return try {
             val s = service ?: return ShellResult(false, -1, "", "Servicio Shizuku desconectado.")
@@ -174,7 +298,9 @@ class ShizukuShell(private val context: Context) {
             parseResult(raw)
         } catch (t: Throwable) {
             service = null
-            ShellResult(false, -1, "", t.message ?: "Error de conexión con Shizuku.")
+            val msg = "${t.javaClass.simpleName}: ${t.message ?: "Error de conexión con Shizuku."}"
+            DiagnosticsLog.recordError("shizuku.execShell", msg)
+            ShellResult(false, -1, "", msg)
         }
     }
 
@@ -191,7 +317,7 @@ class ShizukuShell(private val context: Context) {
                 stderr = obj.optString("stderr", ""),
             )
         } catch (t: Throwable) {
-            ShellResult(false, -1, "", t.message ?: "Respuesta inválida")
+            ShellResult(false, -1, "", "Respuesta inválida: ${t.message}")
         }
     }
 }

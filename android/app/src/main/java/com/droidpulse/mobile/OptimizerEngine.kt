@@ -235,10 +235,22 @@ class OptimizerEngine(
     }
 
     fun loadDatabase(): BloatDb {
+        val rawFromCache = try {
+            val cachedFile = File(context.filesDir, UpdateManager.RULES_CACHE_FILE)
+            if (cachedFile.exists()) {
+                val txt = cachedFile.readText(Charsets.UTF_8)
+                if (UpdateManager.validateRulesJson(txt) != null) txt else null
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
         return try {
-            val raw = context.assets.open("bloatware_db.json").bufferedReader().use { it.readText() }
+            val raw = rawFromCache
+                ?: context.assets.open("bloatware_db.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(raw)
-            val version = json.optString("version", "1.1.2")
+            val version = json.optString("version", BuildConfig.VERSION_NAME)
             val rulesArr = json.optJSONArray("rules") ?: JSONArray()
             val rules = mutableListOf<BloatRule>()
             for (i in 0 until rulesArr.length()) {
@@ -312,12 +324,13 @@ class OptimizerEngine(
         return emptyMap()
     }
 
-    fun isXiaomiDevice(): Boolean {
-        val b = (Build.BRAND ?: "").lowercase()
-        val m = (Build.MANUFACTURER ?: "").lowercase()
-        return b.contains("xiaomi") || b.contains("redmi") || b.contains("poco") ||
-            m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
-    }
+    fun oemFamily(): OemFamily = Diagnostics.detectOem()
+
+    fun isXiaomiDevice(): Boolean = Diagnostics.isXiaomi(oemFamily())
+
+    fun isTranssionDevice(): Boolean = oemFamily() == OemFamily.TRANSSION
+
+    fun isBatteryOptimizationIgnored(): Boolean = DiagnosticsLog.isBatteryOptimizationIgnored(context)
 
     /** Non-destructive check for Xiaomi's extra "USB debugging (Security settings)" toggle. */
     fun checkXiaomiSecurityMissing(): Boolean {
@@ -327,10 +340,15 @@ class OptimizerEngine(
         return !shell.exec("settings", "put", "global", "window_animation_scale", valStr).ok
     }
 
-    fun generateRadiography(): Radiography {
+    fun generateRadiography(onProgress: ((String) -> Unit)? = null): Radiography {
+        onProgress?.invoke("Cargando catálogo de reglas...")
+        DiagnosticsLog.crumb("radio.start")
         val db = loadDatabase()
+        onProgress?.invoke("Leyendo RAM, almacenamiento y batería...")
         val local = readLocalMetrics()
+        onProgress?.invoke("Detectando teclado y launcher protegidos...")
         val protected = getDynamicProtected()
+        onProgress?.invoke("Midiendo consumo real de procesos...")
         val ramMap = readProcessRamMap()
         val topProcesses = ramMap.entries
             .filter { it.value >= 10.0 }
@@ -340,6 +358,7 @@ class OptimizerEngine(
 
         val metrics = local.copy(topProcesses = topProcesses)
 
+        onProgress?.invoke("Listando apps instaladas...")
         val sysSet = shell.exec("pm", "list", "packages", "-s").stdout.lines()
             .mapNotNull { line ->
                 if (line.startsWith("package:")) line.removePrefix("package:").trim().takeIf { it.isNotEmpty() } else null
@@ -359,6 +378,8 @@ class OptimizerEngine(
                 } else null
             }
             .sorted()
+
+        onProgress?.invoke("Clasificando apps y juegos...")
 
         val ruleMap = db.rules.associateBy { it.pkg }
         val games = db.games.filter { it.pkg in enabledSet }
